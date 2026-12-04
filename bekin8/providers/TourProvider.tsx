@@ -15,7 +15,7 @@ type TourCtx = {
   measureTarget: (key: string) => Promise<Rect | null>;
   startTour: (
     steps: TourStep[],
-    opts?: { onFinish?: () => void; onClose?: () => void; startAtTarget?: string; startAtStepId?: string; isReplay?: boolean; dismissLabel?: string }
+    opts?: { onFinish?: () => void; onClose?: () => void; onDismiss?: (step: TourStep | undefined) => void; startAtTarget?: string; startAtStepId?: string; isReplay?: boolean; dismissLabel?: string }
   ) => void;
   /**
    * Replace a SINGLE step (matched by id) in the active tour, splicing the provider's OWN current
@@ -45,6 +45,14 @@ type TourCtx = {
    *  NOT replay entrance animations; 'forward'/'jump' may animate reveals. */
   navDir: "forward" | "back" | "jump";
   isActive: boolean;
+  /**
+   * Take the tour's text box and button off the screen (true) or bring them back (false) without
+   * ending or moving the tour, for a host whose own sheet opens during a free-interaction step
+   * (Home's Beacon options on the finale). Reset when a tour starts or ends.
+   */
+  setTourHidden: (hidden: boolean) => void;
+  /** Where the fixed text box ends (px from the top), 0 while no tour is up. */
+  calloutBottom: number;
 };
 
 const Ctx = createContext<TourCtx>({
@@ -60,6 +68,8 @@ const Ctx = createContext<TourCtx>({
   currentStepTarget: undefined,
   navDir: "forward",
   isActive: false,
+  setTourHidden: () => {},
+  calloutBottom: 0,
 });
 
 export const TourProvider: React.FC<React.PropsWithChildren> = ({ children }) => {
@@ -69,7 +79,9 @@ export const TourProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
   // a centered phone-width column, so window coordinates would put the spotlight in the wrong place.
   const rootRef = useRef<View | null>(null);
   const [frame, setFrame] = useState<{ width: number; height: number } | null>(null);
-  const cb = useRef<{ onFinish?: () => void; onClose?: () => void }>({});
+  const cb = useRef<{ onFinish?: () => void; onClose?: () => void; onDismiss?: (step: TourStep | undefined) => void }>({});
+  const [hidden, setHidden] = useState(false);
+  const [calloutBottom, setCalloutBottom] = useState(0);
   // Stack of step indices actually visited, so Back follows the real path (handles branches).
   const history = useRef<number[]>([]);
   const activeRef = useRef(false);
@@ -108,11 +120,12 @@ export const TourProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
   const startTour = useCallback(
     (
       s: TourStep[],
-      opts?: { onFinish?: () => void; onClose?: () => void; startAtTarget?: string; startAtStepId?: string; isReplay?: boolean; dismissLabel?: string }
+      opts?: { onFinish?: () => void; onClose?: () => void; onDismiss?: (step: TourStep | undefined) => void; startAtTarget?: string; startAtStepId?: string; isReplay?: boolean; dismissLabel?: string }
     ) => {
       if (activeRef.current) return; // a tour is already running, don't clobber it
       activeRef.current = true;
-      cb.current = { onFinish: opts?.onFinish, onClose: opts?.onClose };
+      cb.current = { onFinish: opts?.onFinish, onClose: opts?.onClose, onDismiss: opts?.onDismiss };
+      setHidden(false);
       history.current = [];
       setNavDir("forward");
       setIsReplay(!!opts?.isReplay);
@@ -155,6 +168,8 @@ export const TourProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
     if (!activeRef.current) return; // idempotent: a double end (Next-past-last twice, or Next then Skip) is a no-op
     activeRef.current = false;
     setSteps(null);
+    setHidden(false);
+    setCalloutBottom(0);
     history.current = [];
     setIndex(0);
     if (finished) cb.current.onFinish?.();
@@ -201,7 +216,17 @@ export const TourProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
     });
   }, []);
 
-  const onSkip = useCallback(() => endTour(false), [endTour]);
+  // The dismiss link ("Later"): the user is leaving early. The host hears which step they were on
+  // (so it can leave them on the page that step was about) before the usual close.
+  const stepNowRef = useRef<TourStep | undefined>(undefined);
+  const onSkip = useCallback(() => {
+    if (!activeRef.current) return;
+    const dismiss = cb.current.onDismiss;
+    const step = stepNowRef.current;
+    endTour(false);
+    dismiss?.(step);
+  }, [endTour]);
+  const setTourHidden = useCallback((h: boolean) => setHidden(h), []);
 
   // Android hardware back: while a tour is up, map Back to the tour's OWN Back (step back through the
   // visited path) when there is history, else dismiss the tour. Returning true stops the OS from popping
@@ -216,6 +241,7 @@ export const TourProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
     return () => sub.remove();
   }, [steps, onPrev, onSkip]);
 
+  stepNowRef.current = steps?.[index];
   const currentStepId = steps?.[index]?.id;
   const currentStepTarget = steps?.[index]?.target;
   // Interactive steps let the user touch/edit the highlighted element, so the app subtree must stay
@@ -237,6 +263,8 @@ export const TourProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
         currentStepTarget,
         navDir,
         isActive: !!steps,
+        setTourHidden,
+        calloutBottom,
       }}
     >
       {/* Hide the app from assistive tech on NON-interactive steps so VoiceOver focus stays in the
@@ -269,6 +297,8 @@ export const TourProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
           isReplay={isReplay}
           dismissLabel={dismissLabel}
           frame={frame}
+          hidden={hidden}
+          onCalloutBottom={setCalloutBottom}
         />
       )}
       </View>

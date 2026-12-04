@@ -19,7 +19,12 @@
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false,
         "EXDevMenuShowFloatingActionButton": false,
-        "NSContactsUsageDescription": "Pick people to text your beacon to. BeKin only gets the contact you choose, and it stays on your phone."
+        "NSContactsUsageDescription": "Pick people to text your beacon to. BeKin only gets the contact you choose, and it stays on your phone.",
+        "NSCalendarsUsageDescription": "Add a beacon to your calendar. BeKin only opens the new event screen and never reads your calendar.",
+        "NSCalendarsWriteOnlyAccessUsageDescription": "Add a beacon to your calendar. BeKin only opens the new event screen and never reads your calendar.",
+        "NSCalendarsFullAccessUsageDescription": "Add a beacon to your calendar. BeKin only opens the new event screen and never reads your calendar.",
+        "NSRemindersUsageDescription": "BeKin does not use your reminders. This is required by the calendar feature that adds a beacon to your calendar.",
+        "NSRemindersFullAccessUsageDescription": "BeKin does not use your reminders. This is required by the calendar feature that adds a beacon to your calendar."
       },
       "privacyManifests": {
         "NSPrivacyCollectedDataTypes": [
@@ -94,6 +99,16 @@
               "scheme": "https",
               "host": "www.waldgrave.com",
               "pathPrefix": "/bekin/invite"
+            },
+            {
+              "scheme": "https",
+              "host": "www.waldgrave.com",
+              "pathPrefix": "/bekin/p/"
+            },
+            {
+              "scheme": "https",
+              "host": "www.waldgrave.com",
+              "pathPrefix": "/bekin/u/"
             }
           ],
           "category": [
@@ -108,7 +123,9 @@
       },
       "blockedPermissions": [
         "android.permission.WRITE_CONTACTS",
-        "com.google.android.gms.permission.AD_ID"
+        "com.google.android.gms.permission.AD_ID",
+        "android.permission.READ_CALENDAR",
+        "android.permission.WRITE_CALENDAR"
       ]
     },
     "web": {

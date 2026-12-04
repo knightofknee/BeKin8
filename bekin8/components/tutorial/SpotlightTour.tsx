@@ -4,6 +4,7 @@
 // Rendered at the root (by TourProvider) so it sits above everything, including the tab bar.
 import React, { useEffect, useRef, useState } from "react";
 import {
+  Image,
   View,
   Text,
   Pressable,
@@ -15,6 +16,7 @@ import {
   AccessibilityInfo,
   findNodeHandle,
 } from "react-native";
+import type { ImageSourcePropType } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../../providers/ThemeProvider";
@@ -89,10 +91,27 @@ export type TourStep = {
   /** 'tonal' = a soft outlined CTA, for steps whose real action is IN the app (or in the body) and
    *  the button is only the way past it ("Skip for now"). Default 'primary'. */
   ctaVariant?: "primary" | "tonal";
+  /** A green check right after the title: this step's thing is done. */
+  titleCheck?: boolean;
   /** Center the title (centered cards with a centered hero icon, like the finale). */
   titleCenter?: boolean;
+  /** The top-right link reads "Done" and FINISHES the tour (instead of "Later", which leaves it):
+   *  for a last step whose work is complete. */
+  dismissDone?: boolean;
   /** Hide the top-right dismiss link (the finale, where "Later" makes no sense: Done ends it). */
   hideDismiss?: boolean;
+  /**
+   * A picture of the REAL screen this step is about (a capture of the app, see assets/tour), shown
+   * in the space between the text box and the button. For steps with no live target.
+   */
+  picture?: ImageSourcePropType;
+  /**
+   * A WORKING, local-only demo of the real thing this step is about (components/tutorial/TourDemos),
+   * drawn in the same area as `picture`: from under the text box down to the button. It takes
+   * touches, is clipped to that area, and gets exactly that area's size (flex: 1), so a demo taller
+   * than the area scrolls itself. A function is called on each render of the step.
+   */
+  demo?: React.ReactNode | (() => React.ReactNode);
   /** Hide Back on this step even when there's history (setup steps auto-advance once done, so
    *  stepping back into one would just bounce forward again). */
   hideBack?: boolean;
@@ -113,9 +132,18 @@ type Props = {
   frame?: { width: number; height: number } | null;
   /** Overrides the dismiss label entirely (the setup tour uses "Later": the setup bar keeps it). */
   dismissLabel?: string;
+  /** Draw nothing (the tour stays where it is): a host's own sheet is open over the screen and
+   *  the text box would cover it. See TourProvider's setTourHidden. */
+  hidden?: boolean;
+  /** Reports where the fixed text box ends (px from the top of the frame), so a screen can keep
+   *  the thing it shows under the spotlight clear of it. */
+  onCalloutBottom?: (y: number) => void;
 };
 
 const DIM = "rgba(0,0,0,0.62)";
+// Every text box is at least this tall (eyebrow + a two-line title + a two-line body), so the
+// title and the picture under it sit at the same height on every step.
+const CALLOUT_MIN_H = 200;
 const PAD = 8;
 
 // Strip emoji from the SPOKEN step title so VoiceOver/TalkBack don't read "fire"/"party popper" after
@@ -123,7 +151,9 @@ const PAD = 8;
 const stripEmoji = (s: string) =>
   s.replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2190}-\u{21FF}\u{FE0F}\u{200D}]/gu, "").replace(/\s+/g, " ").trim();
 
-export default function SpotlightTour({ steps, index, canBack, measureTarget, onNext, onPrev, onSkip, isReplay = false, dismissLabel, frame }: Props) {
+const BACK_W = 92;
+
+export default function SpotlightTour({ steps, index, canBack, measureTarget, onNext, onPrev, onSkip, isReplay = false, dismissLabel, frame, hidden = false, onCalloutBottom }: Props) {
   const { colors } = useTheme();
   const win = useWindowDimensions();
   const W = frame?.width ?? win.width;
@@ -166,7 +196,8 @@ export default function SpotlightTour({ steps, index, canBack, measureTarget, on
   const isLast = index === steps.length - 1;
   const total = steps.length;
   const current = index + 1;
-  const eyebrowText = step?.eyebrow ?? `STEP ${current} OF ${total}`;
+  // Always say where you are (Brian, 2026-12-01). A step's own eyebrow only shows on a one-step tour.
+  const eyebrowText = total > 1 ? `STEP ${current} OF ${total}` : step?.eyebrow ?? `STEP ${current} OF ${total}`;
 
   // On each step: reset to a clean keyboard baseline, run the side effect, and announce it for
   // assistive tech. The target MEASUREMENT / spotlight tracking lives in the next effect.
@@ -294,7 +325,14 @@ export default function SpotlightTour({ steps, index, canBack, measureTarget, on
     }
   }, [index, step?.ctaDisabled, step?.id]);
 
-  if (!step) return null;
+  // Where the fixed text box ends, for screens that place their content under it.
+  const calloutBottomY = insets.top + 12 + Math.max(calloutH, step?.placement === "below" ? 0 : CALLOUT_MIN_H);
+  useEffect(() => {
+    onCalloutBottom?.(calloutBottomY);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [calloutBottomY]);
+
+  if (!step || hidden) return null;
 
   const goNext = () => {
     if (isLast) success();
@@ -324,7 +362,7 @@ export default function SpotlightTour({ steps, index, canBack, measureTarget, on
   let hy = rect ? Math.max(insets.top + EDGE, rect.y - PAD - xtra - (step.holePadTop ?? 0)) : 0;
   if (rect && step.placement === "top" && calloutH > 0) {
     // Trim only the HEADROOM: the ring never starts below the target's own top.
-    hy = Math.max(hy, Math.min(rect.y - PAD - xtra, insets.top + 12 + calloutH + 8));
+    hy = Math.max(hy, Math.min(rect.y - PAD, insets.top + 12 + calloutH + 8));
   }
   const holeBottom = rect ? Math.max(hy, Math.min(H - EDGE, rect.y + rect.height + PAD + xtra + (step.holePadBottom ?? 0))) : 0;
   const hh = holeBottom - hy;
@@ -359,47 +397,44 @@ export default function SpotlightTour({ steps, index, canBack, measureTarget, on
   // BottomBar is 64 + 8 inset, flush at the screen bottom (the home indicator sits within it), so
   // clearing 72 + a small margin keeps Back/Next just above it, do NOT also add insets.bottom
   // (that double-counts the home indicator and left a dead gap below the box).
-  const TAB_BAR_CLEARANCE = 72;
   const kbActive = kbHeight > 0;
-  const bottomLimit = kbActive ? H - kbHeight - 12 : H - TAB_BAR_CLEARANCE - 12;
-  // Floor for a LOW-anchored callout: above the keyboard when typing, else just above the tab bar.
-  const lowBottom = kbActive ? kbHeight + 12 : TAB_BAR_CLEARANCE + 12;
+  // THE BUTTON NEVER MOVES (Brian, 2026-11-30): Next/Done is one full-width button in one fixed
+  // spot, over the (dimmed, blocked) tab bar, the same on every step of every tour, so someone
+  // clicking through never has to find it again. Back lives in the card's top row, so it can come
+  // and go without resizing or shifting the button. While typing, the bar rides above the keyboard.
+  const NAV_H = 52;
+  const navBottom = kbActive ? kbHeight + 8 : Math.max(insets.bottom, 8) + 6;
+  const NAV_CLEARANCE = navBottom + NAV_H; // everything else stays above this
+  const bottomLimit = H - NAV_CLEARANCE - 12;
+  // Floor for a LOW-anchored callout: just above the button bar.
+  const lowBottom = NAV_CLEARANCE + 12;
   // A top callout would cover the target if the target starts within the top zone. Fixed estimate
   // (not the measured height) so the TOP/LOW choice is stable and never flips frame-to-frame. A
   // step can force a slot via `placement` (e.g. step 1 forces TOP so it clears the caption below).
-  const TOP_ZONE = TOP_LIMIT + 260;
-  const useLow =
-    step.placement === "low"
-      ? true
-      : step.placement === "top" || step.placement === "below" || step.placement === "center"
-      ? false
-      : useLowLocked ?? (!!rect && hy < TOP_ZONE);
+  // THE TEXT BOX NEVER MOVES EITHER (Brian, 2026-11-30): every step puts it in the same top slot,
+  // at the same height, so the title is always where the eye already is. The one exception is a
+  // 'below' step (the rare "pick a username" step), whose box hangs under the field being typed in.
   let calloutPos: any;
   let calloutMaxH: number;
-  const centered = step.placement === "center";
-  if (centered) {
-    // Centered card: a flex wrapper below does the centering, so only the side insets matter here.
-    calloutPos = { left: 18, right: 18 };
-    calloutMaxH = Math.max(120, H - TOP_LIMIT - lowBottom - CARD_PAD);
-  } else if (step.placement === "below" && belowAnchorBottom != null) {
-    // Anchor JUST BELOW the anchor element (the spotlighted target, or a shared `belowTarget`) and grow
-    // downward. `belowGap` leaves a peek of what's under it for orientation; the box scrolls if its
-    // content is taller than the space left. Gated on a fresh measurement so it never anchors off the
-    // previous step's (stale) rect; the callout is hidden until then.
-    const top = Math.min(belowAnchorBottom + (step.belowGap ?? 12), H - 220);
+  const centered = false;
+  if (step.placement === "below" && belowAnchorBottom != null && !kbActive) {
+    const top = Math.min(belowAnchorBottom + (step.belowGap ?? 12), H - lowBottom - 180);
     calloutPos = { top, left: 18, right: 18 };
-    // Subtract the card's own vertical padding, otherwise the ScrollView cap lets the padded box
-    // run past the bottom of the screen and the Back/Next row gets clipped.
-    calloutMaxH = Math.max(120, H - top - 8 - CARD_PAD);
-  } else if (useLow) {
+    calloutMaxH = Math.max(120, H - top - lowBottom - CARD_PAD);
+  } else if (step.placement === "below" && kbActive) {
     calloutPos = { bottom: lowBottom, left: 18, right: 18 };
     calloutMaxH = Math.max(120, H - lowBottom - TOP_LIMIT - CARD_PAD);
   } else {
     calloutPos = { top: TOP_LIMIT, left: 18, right: 18 };
-    // Keep the callout FULLY visible (sized to its content): don't shrink it to clear the spotlight.
-    // It sits above the target and will only overlap a tall target (e.g. the flame), acceptable.
     calloutMaxH = Math.max(120, bottomLimit - TOP_LIMIT - CARD_PAD);
   }
+  // Where the picture goes: from under the text box down to the button.
+  const picTop = TOP_LIMIT + Math.max(calloutH, CALLOUT_MIN_H) + 12;
+  const picH = H - NAV_CLEARANCE - 12 - picTop;
+  // A demo uses the very same area (a little wider: it is a piece of the app, not a photo of it).
+  const demoNode = typeof step.demo === "function" ? step.demo() : step.demo;
+  const hasDemo = demoNode != null && demoNode !== false;
+  const opaque = !!step.picture || hasDemo; // nothing of the app shows through behind either
 
   // Block the whole screen unless this interactive step already has a FRESH hole to expose, so touches
   // never fall through during the navigate-then-measure window and the stale ring never takes a tap. A
@@ -428,7 +463,7 @@ export default function SpotlightTour({ steps, index, canBack, measureTarget, on
       )}
 
       {!freeStep &&
-        (rect ? (
+        (rect && !opaque ? (
           <>
             <View pointerEvents={dimPE} style={[styles.dim, { left: 0, top: 0, width: W, height: hy }]} />
             <View
@@ -446,8 +481,18 @@ export default function SpotlightTour({ steps, index, canBack, measureTarget, on
             />
           </>
         ) : (
-          <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: DIM }]} />
+          <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: opaque ? "rgba(6,8,14,0.94)" : DIM }]} />
         ))}
+
+      {hasDemo && picH > 56 ? (
+        <View key={step.id ?? `demo-${index}`} style={[styles.demoWrap, { top: picTop, height: picH, backgroundColor: colors.bg }]}>{demoNode}</View>
+      ) : null}
+
+      {step.picture && !hasDemo && picH > 120 ? (
+        <View pointerEvents="none" style={[styles.picWrap, { top: picTop, height: picH }]}>
+          <Image source={step.picture} resizeMode="contain" style={styles.pic} accessibilityIgnoresInvertColors />
+        </View>
+      ) : null}
 
       {/* Tap-to-advance: the spotlighted element advances the tour (the next step opens it). Sits
           above the blocking layer so taps in the hole reach this instead of the real element. */}
@@ -474,6 +519,7 @@ export default function SpotlightTour({ steps, index, canBack, measureTarget, on
           styles.callout,
           { backgroundColor: colors.tourSurface, borderColor: colors.tourBorder },
           centered ? styles.calloutCentered : calloutPos,
+          step.placement === "below" ? null : { minHeight: CALLOUT_MIN_H },
           calloutHidden && styles.calloutHidden,
         ]}
         onLayout={(e) => setCalloutH(e.nativeEvent.layout.height)}
@@ -493,15 +539,24 @@ export default function SpotlightTour({ steps, index, canBack, measureTarget, on
               <Ionicons name="sparkles" size={13} color={colors.primary} />
               <Text style={[styles.eyebrowTxt, { color: colors.primary }]}>{eyebrowText}</Text>
             </View>
-            {step.hideDismiss ? null : (
-              <Pressable hitSlop={10} onPress={skip} accessibilityRole="button" accessibilityLabel={dismissLabel ?? (isReplay ? "Close tour" : "Skip tour")}>
-                <Text style={[styles.skipTxt, { color: colors.subtle }]}>{dismissLabel ?? (isReplay ? "Close" : "Skip tour")}</Text>
-              </Pressable>
-            )}
+            <View style={styles.eyebrowActions}>
+              {/* Back lives at the bottom, beside Next. Up here is only the way out: "Later", or
+                  "Done" once a step says the tour is finished (dismissDone). */}
+              {step.hideDismiss ? null : step.dismissDone ? (
+                <Pressable hitSlop={10} onPress={goNext} accessibilityRole="button" accessibilityLabel="Done">
+                  <Text style={[styles.skipTxt, { color: colors.primary }]}>Done</Text>
+                </Pressable>
+              ) : (
+                <Pressable hitSlop={10} onPress={skip} accessibilityRole="button" accessibilityLabel={dismissLabel ?? (isReplay ? "Close tour" : "Skip tour")}>
+                  <Text style={[styles.skipTxt, { color: colors.subtle }]}>{dismissLabel ?? (isReplay ? "Close" : "Skip tour")}</Text>
+                </Pressable>
+              )}
+            </View>
           </View>
 
-          <Text ref={titleRef} accessibilityRole="header" style={[styles.title, { color: colors.text }, step.titleCenter && { textAlign: "center" }]} numberOfLines={2}>
+          <Text ref={titleRef} accessibilityRole="header" style={[styles.title, { color: colors.text }, step.titleCenter && { textAlign: "center" }, step.placement === "below" ? null : styles.titleTwoLines]} numberOfLines={2}>
             {step.title}
+            {step.titleCheck ? <Text>{"  "}<Ionicons name="checkmark-circle" size={20} color={colors.success} /></Text> : null}
           </Text>
 
           {typeof step.body === "string" ? (
@@ -510,41 +565,53 @@ export default function SpotlightTour({ steps, index, canBack, measureTarget, on
             step.body
           )}
 
-          <View style={styles.nav}>
-            {canBack && !step.hideBack && (
-              <Pressable onPress={goBack} style={styles.btnGhost} accessibilityRole="button" accessibilityLabel="Back">
-                <Text style={[styles.btnGhostTxt, { color: colors.subtle }]}>Back</Text>
-              </Pressable>
-            )}
-            {(() => {
-              const tonal = step.ctaVariant === "tonal" && !ctaDisabled;
-              return (
-                <Pressable
-                  onPress={ctaDisabled ? undefined : goNext}
-                  disabled={ctaDisabled}
-                  style={[
-                    styles.btnPrimary,
-                    { backgroundColor: ctaDisabled ? colors.border : tonal ? colors.primary + "1F" : colors.primary },
-                    tonal && { borderWidth: 1, borderColor: colors.primary + "66" },
-                  ]}
-                  accessibilityRole="button"
-                  accessibilityState={{ disabled: ctaDisabled }}
-                  accessibilityHint={ctaDisabled ? (step.ctaDisabledNote ?? "Complete this step to continue") : undefined}
-                >
-                  <Text style={[styles.btnPrimaryTxt, tonal && { color: colors.primary }, ctaDisabled && { color: colors.subtle }]}>
-                    {step.cta ?? (isLast ? "Done" : "Next")}
-                  </Text>
-                </Pressable>
-              );
-            })()}
-          </View>
-
           {ctaDisabled && step.ctaDisabledNote ? (
             <Text style={[styles.ctaNote, { color: colors.subtle }]}>{step.ctaDisabledNote}</Text>
           ) : null}
         </ScrollView>
       </View>
       </View>
+
+      {/* Back, always in the same spot beside Next (greyed out when there is nowhere to go back
+          to, so Next never changes size). */}
+      {(() => {
+        const backOff = !canBack || !!step.hideBack;
+        return (
+          <Pressable
+            onPress={backOff ? undefined : goBack}
+            disabled={backOff}
+            style={[styles.backBtn, { bottom: navBottom, height: NAV_H, backgroundColor: colors.tourSurface, borderColor: colors.border }]}
+            accessibilityRole="button"
+            accessibilityLabel="Back"
+            accessibilityState={{ disabled: backOff }}
+          >
+            {/* Greyed text, solid fill: a see-through button would show the tab bar under it. */}
+            <Text style={[styles.btnPrimaryTxt, { color: backOff ? colors.subtle : colors.text }, backOff && { opacity: 0.55 }]}>Back</Text>
+          </Pressable>
+        );
+      })()}
+      {/* The main button, always here (see NAV_H above). */}
+      {(() => {
+        const tonal = step.ctaVariant === "tonal" && !ctaDisabled;
+        return (
+          <Pressable
+            onPress={ctaDisabled ? undefined : goNext}
+            disabled={ctaDisabled}
+            style={[
+              styles.navBtn,
+              { bottom: navBottom, height: NAV_H, backgroundColor: ctaDisabled ? colors.border : tonal ? colors.tourSurface : colors.primary },
+              tonal && { borderWidth: 1.5, borderColor: colors.primary },
+            ]}
+            accessibilityRole="button"
+            accessibilityState={{ disabled: ctaDisabled }}
+            accessibilityHint={ctaDisabled ? (step.ctaDisabledNote ?? "Complete this step to continue") : undefined}
+          >
+            <Text style={[styles.btnPrimaryTxt, tonal && { color: colors.primary }, ctaDisabled && { color: colors.subtle }]}>
+              {step.cta ?? (isLast ? "Done" : "Next")}
+            </Text>
+          </Pressable>
+        );
+      })()}
     </View>
   );
 }
@@ -567,16 +634,40 @@ const styles = StyleSheet.create({
   eyebrowRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 8 },
   eyebrow: { flexDirection: "row", alignItems: "center", gap: 5 },
   eyebrowTxt: { fontSize: 11, fontWeight: "800", letterSpacing: 0.8 },
-  title: { fontSize: 18, fontWeight: "800", marginBottom: 8 },
+  title: { fontSize: 18, lineHeight: 23, fontWeight: "800", marginBottom: 8 },
+  titleTwoLines: { minHeight: 46 },
+  picWrap: { position: "absolute", left: 18, right: 18, alignItems: "center", justifyContent: "flex-start" },
+  pic: { width: "100%", height: "100%", borderRadius: 18 },
+  demoWrap: { position: "absolute", left: 12, right: 12, borderRadius: 18, overflow: "hidden" },
   skipTxt: { fontSize: 14, fontWeight: "700" },
   body: { fontSize: 15, lineHeight: 22 },
-  nav: { flexDirection: "row", alignItems: "center", gap: 12, marginTop: 10 },
-  btnGhost: { paddingVertical: 10, paddingHorizontal: 12, borderRadius: 10 },
-  btnGhostTxt: { fontSize: 15, fontWeight: "600" },
+  eyebrowActions: { flexDirection: "row", alignItems: "center", gap: 18 },
+  backBtn: {
+    position: "absolute",
+    left: 18,
+    width: BACK_W,
+    borderRadius: 14,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    elevation: 16,
+  },
+  navBtn: {
+    position: "absolute",
+    left: 18 + BACK_W + 10,
+    right: 18,
+    borderRadius: 14,
+    alignItems: "center",
+    justifyContent: "center",
+    shadowColor: "#000",
+    shadowOpacity: 0.45,
+    shadowRadius: 16,
+    shadowOffset: { width: 0, height: 6 },
+    elevation: 16,
+  },
   calloutHidden: { opacity: 0 },
   calloutCentered: { position: "relative", marginHorizontal: 18 },
   // Why-the-CTA-is-grayed line, under the nav row.
   ctaNote: { fontSize: 12, fontWeight: "600", textAlign: "center", marginTop: 8 },
-  btnPrimary: { flex: 1, paddingVertical: 12, borderRadius: 12, alignItems: "center" },
   btnPrimaryTxt: { color: "#fff", fontSize: 16, fontWeight: "700" },
 });

@@ -2,13 +2,16 @@
 // Celebration for a link-made friendship. Two variants:
 //   'first' - a NEW user's very first friend (shown before the tutorial): big fire, warm welcome.
 //   'link'  - an EXISTING user adding another friend via their link: quicker, handshake-flavored.
+//   'joined' / 'linked' / 'accepted' - shown to the OTHER side: someone NEW came in through MY
+//                           link, someone already on BeKin used it, or someone accepted MY request
+//                           (functions/src/friendNotice.ts). Names here are display names, so no "@".
 // Either way the friendship is already made with zero friction; this screen just celebrates it.
 import React, { useEffect, useRef } from 'react';
 import { Animated, Easing, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useTheme } from '../providers/ThemeProvider';
 import { success } from '../utils/haptics';
 
-export type FriendCelebrationVariant = 'first' | 'link';
+export type FriendCelebrationVariant = 'first' | 'link' | 'joined' | 'linked' | 'accepted' | 'group';
 
 type Props = {
   visible: boolean;
@@ -52,7 +55,8 @@ export default function FriendCelebration({ visible, friendNames, variant, onDon
     };
   }, [visible, pop, ringScale, ringOpacity]);
 
-  const labels = friendNames.filter(Boolean).map((n) => `@${n}`);
+  const mine = variant === 'joined' || variant === 'linked' || variant === 'accepted' || variant === 'group';
+  const labels = friendNames.filter(Boolean).map((n) => (mine ? n : `@${n}`));
   const who =
     labels.length === 0
       ? 'your friend'
@@ -72,6 +76,40 @@ export default function FriendCelebration({ visible, friendNames, variant, onDon
             ? 'Their links connected you automatically. When they light a beacon, you’ll see it here, and they’ll see yours.'
             : 'Their link connected you automatically. When they light a beacon, you’ll see it here, and they’ll see yours.',
           cta: 'Okay',
+        }
+      : variant === 'joined'
+      ? {
+          emoji: '🎉',
+          ring: colors.primary,
+          title: `${who.charAt(0).toUpperCase()}${who.slice(1)} joined BeKin`,
+          body: 'They used your link, so you’re connected. Light a beacon and they’ll see it.',
+          cta: 'Nice',
+        }
+      : variant === 'linked'
+      ? {
+          emoji: '🎉',
+          ring: colors.primary,
+          title: `${who.charAt(0).toUpperCase()}${who.slice(1)} used your friend link`,
+          body: 'You’re connected. Light a beacon and they’ll see it.',
+          cta: 'Nice',
+        }
+      : variant === 'group'
+      ? {
+          emoji: '🎉',
+          ring: colors.primary,
+          title: `You and ${who} are connected`,
+          body: 'You came in through the same invite. Light a beacon and they’ll see it.',
+          cta: 'Nice',
+        }
+      : variant === 'accepted'
+      ? {
+          emoji: '🤝',
+          ring: colors.success,
+          title: many
+            ? `${who.charAt(0).toUpperCase()}${who.slice(1)} accepted your requests`
+            : `${who.charAt(0).toUpperCase()}${who.slice(1)} accepted your request`,
+          body: 'You’re connected. Light a beacon and they’ll see it.',
+          cta: 'Nice',
         }
       : {
           emoji: '🤝',

@@ -9,7 +9,7 @@ import { Ionicons } from "@expo/vector-icons";
 import BottomBar from "../components/BottomBar";
 import { SCREEN_PAD } from "../components/ui/layout";
 import { useAuth } from "../providers/AuthProvider";
-import { useTheme, type ThemePref } from "../providers/ThemeProvider";
+import { useTheme } from "../providers/ThemeProvider";
 import { ensureNotifyPermission } from "../lib/notifyPermission";
 import { useTourTarget } from "../providers/TourProvider";
 import { tap, selection } from '../utils/haptics';
@@ -30,7 +30,7 @@ const colors = {
 };
 
 export default function SettingsScreen() {
-  const { colors: tc, pref, setPref } = useTheme();
+  const { colors: tc } = useTheme();
 
   const shareApp = async () => {
     tap();
@@ -61,6 +61,10 @@ export default function SettingsScreen() {
   const [commentOnCommentNotifyBusy, setCommentOnCommentNotifyBusy] = useState(false);
   const [newPostNotify, setNewPostNotify] = useState(false);
   const [newPostNotifyBusy, setNewPostNotifyBusy] = useState(false);
+  const [followNotify, setFollowNotify] = useState(false);
+  const [followNotifyBusy, setFollowNotifyBusy] = useState(false);
+  const [showNotifyCount, setShowNotifyCount] = useState(true);
+  const [showNotifyCountBusy, setShowNotifyCountBusy] = useState(false);
   const router = useRouter();
   const commentsTarget = useTourTarget("settings-comments");
   const commentNotifyTarget = useTourTarget("settings-comment-notify");
@@ -87,6 +91,8 @@ export default function SettingsScreen() {
         setPostCommentNotify(!!d?.postCommentNotify);
         setCommentOnCommentNotify(!!d?.commentOnCommentNotify);
         setNewPostNotify(!!d?.newPostNotify);
+        setFollowNotify(!!d?.followNotify);
+        setShowNotifyCount(d?.showNotifyCount !== false);
       }
     });
     return () => { unsubUser(); unsubProfile(); };
@@ -182,6 +188,43 @@ export default function SettingsScreen() {
       setNewPostNotify(!val);
     } finally {
       setNewPostNotifyBusy(false);
+    }
+  };
+
+  const handleToggleFollowNotify = async (val: boolean) => {
+    selection();
+    const uid = auth.currentUser?.uid;
+    if (!uid || followNotifyBusy) return;
+    if (val) {
+      const granted = await ensureNotifyPermission();
+      if (!granted) return;
+    }
+    setFollowNotify(val);
+    setFollowNotifyBusy(true);
+    try {
+      await setDoc(doc(db, "Profiles", uid), { followNotify: val, updatedAt: serverTimestamp() }, { merge: true });
+    } catch {
+      setFollowNotify(!val);
+    } finally {
+      setFollowNotifyBusy(false);
+    }
+  };
+
+  // Not a push: the unread dot on the Home bell. On unless turned off.
+  const handleToggleShowNotifyCount = async (val: boolean) => {
+    selection();
+    const uid = auth.currentUser?.uid;
+    if (!uid || showNotifyCountBusy) return;
+    setShowNotifyCount(val);
+    updateProfile({ showNotifyCount: val });
+    setShowNotifyCountBusy(true);
+    try {
+      await setDoc(doc(db, "Profiles", uid), { showNotifyCount: val, updatedAt: serverTimestamp() }, { merge: true });
+    } catch {
+      setShowNotifyCount(!val);
+      updateProfile({ showNotifyCount: !val });
+    } finally {
+      setShowNotifyCountBusy(false);
     }
   };
 
@@ -310,6 +353,40 @@ export default function SettingsScreen() {
               {...WEB_WHITE_KNOB}
             />
           </View>
+
+          {/* Notify: someone followed me. Only public profiles can be followed. */}
+          {profile?.publicProfile ? (
+            <View style={[s.row, s.rowBetween, { borderBottomColor: tc.border }]}>
+              <View style={{ flex: 1, paddingRight: 12 }}>
+                <Text style={[s.link, { color: tc.primary }]}>New followers</Text>
+                <Text style={[s.subtle, { color: tc.subtle }]}>Get notified when someone follows you</Text>
+              </View>
+              <Switch
+                value={followNotify}
+                onValueChange={handleToggleFollowNotify}
+                disabled={followNotifyBusy}
+                trackColor={{ false: tc.border, true: tc.primary }}
+                thumbColor="#fff"
+                {...WEB_WHITE_KNOB}
+              />
+            </View>
+          ) : null}
+
+          {/* The unread dot on the Home bell (the bell and the list stay either way). */}
+          <View style={[s.row, s.rowBetween, { borderBottomColor: tc.border }]}>
+            <View style={{ flex: 1, paddingRight: 12 }}>
+              <Text style={[s.link, { color: tc.primary }]}>Show notifications count</Text>
+              <Text style={[s.subtle, { color: tc.subtle }]}>Show the dot on the Home bell when something is new</Text>
+            </View>
+            <Switch
+              value={showNotifyCount}
+              onValueChange={handleToggleShowNotifyCount}
+              disabled={showNotifyCountBusy}
+              trackColor={{ false: tc.border, true: tc.primary }}
+              thumbColor="#fff"
+              {...WEB_WHITE_KNOB}
+            />
+          </View>
           </View>
 
           {/* Share BeKin: shares YOUR friend link, so whoever installs through it lands on the right
@@ -335,7 +412,7 @@ export default function SettingsScreen() {
             small screens this collapses to 0 and the rows above become scrollable. */}
         <View style={{ flex: 1 }} />
 
-        {/* Bottom action group: Edit Profile + theme toggle + Advanced Settings, always visible
+        {/* Bottom action group: Edit Profile + Advanced Settings, always visible
             above the BottomBar on every device, at every scroll position. */}
         <View style={[s.bottomGroup, { marginBottom: 64 + Math.max(insets.bottom, 8) }]}>
           {/* Edit Profile, primary action */}
@@ -345,30 +422,6 @@ export default function SettingsScreen() {
           >
             <Text style={s.prominentBtnTxt}>Edit Profile</Text>
           </Pressable>
-
-          {/* Theme: System (follow the phone's light/dark setting), Light, or Dark. Same footprint as
-              the button it replaced. */}
-          <View
-            style={[s.themeRow, { backgroundColor: tc.inputBg, borderColor: tc.border }]}
-            accessibilityRole="radiogroup"
-          >
-            {THEME_OPTIONS.map((o) => {
-              const on = pref === o.key;
-              return (
-                <Pressable
-                  key={o.key}
-                  onPress={() => { selection(); setPref(o.key); }}
-                  style={[s.themeSeg, on && { backgroundColor: tc.primary }]}
-                  accessibilityRole="radio"
-                  accessibilityState={{ selected: on }}
-                  accessibilityLabel={`${o.label} theme`}
-                >
-                  <Ionicons name={o.icon} size={16} color={on ? '#FFFFFF' : tc.subtle} />
-                  <Text style={[s.themeSegTxt, { color: on ? '#FFFFFF' : tc.text }]}>{o.label}</Text>
-                </Pressable>
-              );
-            })}
-          </View>
 
           <Pressable
             style={({ pressed }) => [s.advancedLink, pressed && { opacity: 0.6 }]}
@@ -440,33 +493,4 @@ const s = StyleSheet.create({
     justifyContent: "center",
     paddingVertical: 18,
   },
-  // Zero-width anchor pinned a space-width before the label's first character; the mode icon hangs
-  // off its RIGHT edge. left: -5 = the gap between the icon's right edge and the label (roughly the
-  // original single-space width). The Ionicons glyph has a KNOWN width (= its size) and renders
-  // identically on simulator and device (emoji tofu advances made this unverifiable), so right: 0
-  // inside the anchor is exact; top: 1 optically aligns the 17pt icon with the 16pt bold label.
-  // Theme row: three equal segments in the old toggle button's footprint.
-  themeRow: {
-    flexDirection: "row",
-    borderRadius: 12,
-    borderWidth: 1,
-    padding: 4,
-    gap: 4,
-  },
-  themeSeg: {
-    flex: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-    paddingVertical: 10,
-    borderRadius: 9,
-  },
-  themeSegTxt: { fontSize: 15, fontWeight: "700" },
 });
-
-const THEME_OPTIONS: { key: ThemePref; label: string; icon: React.ComponentProps<typeof Ionicons>["name"] }[] = [
-  { key: "system", label: "System", icon: "phone-portrait-outline" },
-  { key: "light", label: "Light", icon: "sunny-outline" },
-  { key: "dark", label: "Dark", icon: "moon-outline" },
-];

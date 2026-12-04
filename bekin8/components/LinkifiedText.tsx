@@ -13,19 +13,21 @@ type Props = {
   style?: StyleProp<TextStyle>;
   linkColor: string;
   selectable?: boolean;
+  /** Clamp to this many lines (a long post in a list). */
+  numberOfLines?: number;
 };
 
-export default function LinkifiedText({ text, style, linkColor, selectable = true }: Props) {
+export default function LinkifiedText({ text, style, linkColor, selectable = true, numberOfLines }: Props) {
   const parts = String(text ?? '').split(URL_RE);
   if (parts.length === 1) {
     return (
-      <Text selectable={selectable} style={style}>
+      <Text selectable={selectable} style={style} numberOfLines={numberOfLines}>
         {text}
       </Text>
     );
   }
   return (
-    <Text selectable={selectable} style={style}>
+    <Text selectable={selectable} style={style} numberOfLines={numberOfLines}>
       {parts.map((part, i) =>
         i % 2 === 1 ? (
           <Text

@@ -135,6 +135,104 @@ def haze(im, k):
     return out
 
 
+# ---- the pyre BURNS (Brian, 2026-12-03: "the fire is supposed to be burning the logs, they seem
+# too separate"). Coordinates are pixels on the 540-wide main sprite, read off the painting.
+# The flame rises from the kindling INSIDE the crib, so the app draws the top front log (and the
+# two log ends beside it) again OVER the flame: FRONT is that piece. And the kindling packed
+# between the courses glows from within: one emission layer per gap, so the app can let the fire
+# work its way down the pile.
+FRONT_LOG = (150, 47, 390, 84)                      # x0, top, x1, bottom of the top front log
+FRONT_ENDS = [(105, 38, 152, 84), (386, 40, 432, 84)]  # the round ends of the side logs
+GAPS = [                                             # name, x0, y0, x1, y1
+    ("bed", 162, 6, 388, 50),
+    ("gap1", 150, 79, 388, 103),
+    ("gap2", 150, 133, 398, 152),
+    ("gap3", 122, 180, 412, 214),
+]
+
+
+def burning_layers(orig, dark, lit):
+    w, h = orig.size
+    alpha = orig.getchannel("A")
+
+    m = Image.new("L", (w, h), 0)
+    d = ImageDraw.Draw(m)
+    x0, y0, x1, y1 = FRONT_LOG
+    d.rectangle([x0, y0, x1, y1], fill=255)
+    for e in FRONT_ENDS:
+        d.ellipse(e, fill=255)
+    m = m.filter(ImageFilter.GaussianBlur(2.2))      # soft edge: flame licks over the rim
+    # The top edge is ragged, not ruled: the flame comes over it unevenly.
+    import random
+    rnd = random.Random(77)
+    bite = Image.new("L", (w // 9, 1))
+    bite.putdata([rnd.randint(0, 255) for _ in range(bite.width)])
+    bite = bite.resize((w, 1), Image.BICUBIC).load()
+    mp = m.load()
+    for xx in range(x0 - 4, x1 + 4):
+        depth = 1.5 + 5.5 * bite[xx, 0] / 255.0
+        for k in range(10):
+            yy = y0 - 2 + k
+            mp[xx, yy] = int(mp[xx, yy] * max(0.0, min(1.0, (k - depth + 2.0) / 3.0)))
+    m = ImageChops.multiply(m, alpha)
+    # Lit, this log stands right in the fire: it takes the same warm wash the flame's glow lays
+    # over the rest of the pile (the app draws it ABOVE that glow), and its top edge is burning.
+    hot = lit.convert("RGB")
+    hp = hot.load()
+    for yy in range(max(y0 - 12, 0), min(y1 + 8, h)):
+        rim = max(0.0, 1.0 - (yy - (y0 - 2)) / 11.0) if yy >= y0 - 2 else 1.0
+        for xx in range(x0 - 50, x1 + 50):
+            r, g, b = hp[xx, yy]
+            # screen with a warm light, stronger toward the rim
+            k = 0.26 + 0.5 * rim
+            r = int(r + (255 - r) * k)
+            g = int(g + (205 - g) * k * 0.82) if g < 205 else g
+            b = int(b + (120 - b) * k * 0.45) if b < 120 else b
+            hp[xx, yy] = (r, g, b)
+    hot = hot.convert("RGBA")
+    for src, name in ((dark, "main-front.webp"), (hot, "main-front-lit.webp")):
+        out = src.copy()
+        out.putalpha(m)
+        save(out, name, 90)
+
+    import random
+    lum = orig.convert("L")
+    for gi, (name, gx0, gy0, gx1, gy1) in enumerate(GAPS):
+        box = (gx0, gy0, gx1, gy1)
+        band = lum.crop(box)
+        bw, bh = band.size
+        hist = sorted(band.getdata())
+        lo, mid = hist[len(hist) // 20], hist[len(hist) * 45 // 100]
+        span = max(mid - lo, 1)
+        # Only the DEEP places between the sticks burn bright (fire seen through the lattice); the
+        # sticks keep their wood colour with a faint orange wash, so it reads as wood in a fire and
+        # never as a lit panel.
+        heat = band.point(lambda v: int(255 * max(0.0, min(1.0, (mid - v) / span))))
+        heat = heat.filter(ImageFilter.GaussianBlur(0.9))
+        # Uneven: the fire is hotter in some places than others (seeded, so builds are repeatable).
+        rnd = random.Random(1203 + gi)
+        small = Image.new("L", (max(bw // 26, 3), 2))
+        small.putdata([rnd.randint(70, 255) for _ in range(small.width * small.height)])
+        blob = small.resize((bw, bh), Image.BICUBIC)
+        hp, bp = heat.load(), blob.load()
+        layer = Image.new("RGBA", (bw, bh))
+        lp = layer.load()
+        for yy in range(bh):
+            fy = min(1.0, (yy + 0.5) / 5.0, (bh - yy - 0.5) / 5.0)
+            for xx in range(bw):
+                fx = min(1.0, (xx + 1) / 22.0, (bw - xx) / 22.0)
+                t = hp[xx, yy] / 255.0 * (bp[xx, yy] / 255.0)
+                r = 255
+                g = int(70 + 120 * t + 60 * t * t * t)
+                b = int(12 + 70 * t * t * t)
+                a = int(255 * (0.07 + 0.88 * t) * fx * fy)
+                lp[xx, yy] = (r, g, b, a)
+        full = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        full.paste(layer, (gx0, gy0))
+        full.putalpha(ImageChops.multiply(full.getchannel("A"), alpha))
+        save(full, f"main-{name}.webp", 88)
+
+
 def save(im, name, q=86):
     os.makedirs(OUT, exist_ok=True)
     im.save(os.path.join(OUT, name), "WEBP", quality=q, method=6)
@@ -252,6 +350,7 @@ def build():
     msize = (540, int(main_o.height * 540 / main_o.width))
     save(main_dark.resize(msize, Image.LANCZOS), "main.webp", 90)
     save(main_lit.resize(msize, Image.LANCZOS), "main-lit.webp", 90)
+    burning_layers(main_o.resize(msize, Image.LANCZOS), main_dark.resize(msize, Image.LANCZOS), main_lit.resize(msize, Image.LANCZOS))
 
     hexc = lambda c: "#%02X%02X%02X" % tuple(c)
     lines = [
@@ -268,6 +367,16 @@ def build():
         "export const BEACONS_MAIN = require('../../assets/images/skins/beacons/main.webp');",
         "export const BEACONS_MAIN_LIT = require('../../assets/images/skins/beacons/main-lit.webp');",
         "export const BEACONS_MAIN_ASPECT = %s;" % round(main_o.width / main_o.height, 4),
+        "/** The top front log + log ends, drawn again OVER the flame so it burns inside the crib. */",
+        "export const BEACONS_MAIN_FRONT = require('../../assets/images/skins/beacons/main-front.webp');",
+        "export const BEACONS_MAIN_FRONT_LIT = require('../../assets/images/skins/beacons/main-front-lit.webp');",
+        "/** Fire glowing in the kindling, top of the crib first, then each gap going down. */",
+        "export const BEACONS_MAIN_GLOW = [",
+        "  require('../../assets/images/skins/beacons/main-bed.webp'),",
+        "  require('../../assets/images/skins/beacons/main-gap1.webp'),",
+        "  require('../../assets/images/skins/beacons/main-gap2.webp'),",
+        "  require('../../assets/images/skins/beacons/main-gap3.webp'),",
+        "];",
         "",
         "export type BeaconSite = {",
         "  /** ground point on the painting, fractions of the image */",

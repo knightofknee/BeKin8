@@ -26,6 +26,7 @@ import {
 import { WEB_WHITE_KNOB } from '@/components/ui/webSwitch';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import BeaconStructure from '../components/BeaconStructure';
+import { BeaconPyreFront } from '../components/structures/BeaconPyre';
 import BeaconScene from '../components/BeaconScene';
 import BeaconFire from '../components/BeaconFireSkia';
 import BeaconLighthouseBeam from '../components/BeaconLighthouseBeam';
@@ -42,6 +43,7 @@ import StokeModal from '../components/StokeModal';
 import type { ScenePerson } from '../components/scenes/BeaconsScene';
 import { enableDefaultNotifyFlags, goingNames, useBeaconGoing } from '../lib/rsvp';
 import { useUnreadCount } from '../lib/chatRead';
+import { useUnreadActivity } from '../lib/activity';
 // Centerpiece fire is the GPU Skia shader. The original SVG flame it was A/B'd against is gone:
 // the flag had been pinned on for every skin built since, so the SVG path was unreachable code
 // that still carried three rules-of-hooks violations.
@@ -95,13 +97,21 @@ import { useOnline } from '../providers/NetworkProvider';
 import { tap, press, selection, success, warning } from '../utils/haptics';
 import TutorialResumeBanner from '../components/tutorial/TutorialResumeBanner';
 import BeaconShareSheet from '../components/BeaconShareSheet';
+import LightConfirm, { type LightAsk } from '../components/LightConfirm';
+import { beaconWhen, getBeaconShareUrl } from '../lib/beaconShare';
+import { onTourShare } from '../lib/tourShare';
 import { ensureAutoUsername } from '../lib/autoUsername';
 import { track } from '../lib/analytics';
 import WackyWednesday from '../components/WackyWednesday';
-import { useSetupTour, makeWelcomeBeaconStep, WELCOME_BEACON_ID, type WelcomeBeaconCtx } from '../components/tutorial/setupTour';
+import { useSetupTour, makeWelcomeBeaconStep, makeFinaleStep, setFinaleBeacon, finaleIsFirstRun, onSetupComplete, JOINED_MESSAGE, WELCOME_BEACON_ID, FINALE_ID, type WelcomeBeaconCtx } from '../components/tutorial/setupTour';
+import SetupComplete from '../components/SetupComplete';
 import { useTour, useTourTarget } from '../providers/TourProvider';
 import { useOnboarding } from '../providers/OnboardingProvider';
 import { getSeen, setSeen } from '../lib/tutorialFlags';
+import { DEV_SETUP } from '../lib/devFresh';
+import { onHelpHint } from '../lib/helpHint';
+import PulseRing from '../components/tutorial/PulseRing';
+import { getTourOffer, setTourOffer, inviteArrivalSettled, tomorrowMs, type TourOffer } from '../lib/tourOffer';
 import { ensureNotifyPermission } from '../lib/notifyPermission';
 import { useFireSound } from '../lib/useFireSound';
 import { getFireSoundEnabled, setFireSoundEnabled, onFireSoundChange } from '../lib/fireSoundPref';
@@ -147,7 +157,29 @@ function computeDayAnchor() {
 }
 
 const DEFAULT_BEACON_MESSAGE = 'Hang out at my place?';
+// The "I just joined" note belongs to the one light it went out with: afterwards the usual note is back.
+const lastingNote = (m: string) => (m === JOINED_MESSAGE ? DEFAULT_BEACON_MESSAGE : m);
 const FRIEND_NOTIF_ASK_KEY = '@bekin_friend_notif_ask_at';
+// A lit beacon offers to be shared out when only a friend or two will see it (see afterLight).
+const FEW_FRIENDS = 3;
+const SHARE_OFFER_KEY = '@bekin_share_offer_at';
+const SHARE_OFFER_EVERY_MS = 3 * 24 * 3_600_000;
+// Beacon options outlive the beacon, FOR THE DAY (Brian, 2026-11-30): who it goes to, the note and
+// the time are kept on this device until the day ends, so relighting after leaving Home, or the
+// app, never quietly falls back to "all friends". The next day everything is back to default:
+// a choice from yesterday that you can't see is worse than no memory.
+const LAST_OPTS_KEY = '@bekin_last_beacon_opts';
+// The server holds a light's notification at least this long (FORGIVE_STEPS_MS in
+// functions/src/index.ts; longer for repeat lights, and it stamps the real moment on the beacon as
+// notifyAt): put the beacon out inside the window and nobody is ever told.
+// Mirrors functions/src/index.ts (UNDO_WAIT_MS, UNDO_MIN_RECIPIENTS, MAX_PER_FRIEND_PER_DAY).
+const UNDO_WAIT_S = 15;
+const UNDO_MIN_FRIENDS = 5;
+const NOTIFY_LIMIT = 3;
+// How long the app waits to hear from the server whether this light has an undo wait at all.
+const FORGIVE_MS = 6_000;
+// How long someone who arrived through a beacon link uses Home before being offered the tour.
+const TOUR_OFFER_AFTER_MS = 30_000;
 // Warm text for the ember chat pill.
 const EMBER_TEXT = '#FDE7B0';
 const BEACON_MESSAGE_MAX = 1000;
@@ -174,7 +206,34 @@ export default function HomeScreen() {
   const [myTimePoll, setMyTimePoll] = useState<TimePoll | null>(null);
   const [pollOn, setPollOn] = useState(false);
   const [pollOptions, setPollOptions] = useState<TimeOption[]>([]);
+  // The sheet as it stood when it opened (sheetKeyOf), so closing it untouched writes nothing.
+  const sheetOpenKeyRef = useRef('');
+  // The save in flight (0 = none): a close during it must not save a second time.
+  const savingOptionsRef = useRef(0);
+  const saveSeqRef = useRef(0);
   const [myStokeReady, setMyStokeReady] = useState(false);
+  const [notifyAtMs, setNotifyAtMs] = useState(0);
+  const [notifyHeld, setNotifyHeld] = useState(false);
+  // When I notified each friend in the last day (server-written, OwnerFanOuts/{uid}.sent).
+  const [notifySent, setNotifySent] = useState<Record<string, number[]>>({});
+  useEffect(() => {
+    const uid = user?.uid;
+    if (!uid) return;
+    return onSnapshot(
+      doc(db, 'OwnerFanOuts', uid),
+      (snap) => {
+        const raw = (snap.data() as any)?.sent;
+        const out: Record<string, number[]> = {};
+        if (raw && typeof raw === 'object') {
+          for (const [k, v] of Object.entries(raw)) out[k] = Array.isArray(v) ? v.filter((x: any) => typeof x === 'number') : [];
+        }
+        setNotifySent(out);
+      },
+      () => setNotifySent({})
+    );
+  }, [user?.uid]);
+  const [notifyWaitMs, setNotifyWaitMs] = useState(0);
+  const litAtMsRef = useRef(0);
   // Ids of my beacons the server has already announced (lastNotifiedAt): relighting one sends no
   // second "lit a beacon" push, so its light confirm must not promise one.
   const [announcedIds, setAnnouncedIds] = useState<Set<string>>(() => new Set());
@@ -232,15 +291,25 @@ export default function HomeScreen() {
   const [selectedBeacon, setSelectedBeacon] = useState<FriendBeacon | null>(null);
   const [selectedBeaconMessageId, setSelectedBeaconMessageId] = useState<string | undefined>(undefined);
   // Coach-mark tour: target refs to spotlight + the tour controller.
-  const { updateStepById, isActive, currentStepId } = useTour();
+  const { updateStepById, isActive, currentStepId, setTourHidden, endTour } = useTour();
   const { startSetup, startWelcome } = useSetupTour();
   // Welcome step 1's local practice light (see the Onboarding section below).
   const [practiceLit, setPracticeLit] = useState(false);
+  // Who has answered the practice light so far (sample friends, local only).
+  const [practiceAnswered, setPracticeAnswered] = useState<string[]>([]);
   const onWelcomeBeacon = isActive && currentStepId === WELCOME_BEACON_ID;
-  const fireLit = !!isLit || practiceLit; // drives every fire/scene layer + the fire sound
+  // The tour's last step: all of Home is live under the text box (see setupTour's makeFinaleStep).
+  const onFinale = isActive && currentStepId === FINALE_ID;
+  // Drives every fire/scene layer + the fire sound. Welcome step 1 is a DEMO: while it shows, the
+  // beacon is presented as unlit whatever the real state is, and only the practice light burns.
+  const fireLit = onWelcomeBeacon ? practiceLit : !!isLit || practiceLit;
   // Mirrored into a ref so non-reactive code (doc-sync callbacks) can read the live tour state.
   const tourActiveRef = useRef(isActive);
   tourActiveRef.current = isActive;
+  // "A tour-time write": test-scoped, never remembered as a choice. True for the whole tour EXCEPT
+  // its last step, where the user lights (or saves options) for REAL with the audience they chose.
+  const tourScopedRef = useRef(false);
+  tourScopedRef.current = isActive && currentStepId !== FINALE_ID;
   // Base-setup progress (username + friend + notifications) drives the resume banner.
   const onboarding = useOnboarding();
   const logsRef = useTourTarget('beacon-logs');
@@ -354,8 +423,10 @@ export default function HomeScreen() {
 
   const maybePromptForBeaconNotifications = async () => {
     // Never pop over the tour: the tour's own scripted light/save calls this, and its notifications
-    // step already handles permission. The modal would otherwise cover the coach-mark.
-    if (isActive) return;
+    // step already handles permission. The modal would otherwise cover the coach-mark. (The ref,
+    // not the render's isActive: a light started from the tour's last step ends the tour first.)
+    // The last step is real, so its light does ask (tourScopedRef).
+    if (tourScopedRef.current) return;
     try {
       const perm = await Notifications.getPermissionsAsync();
       // 'granted' is true on iOS once allowed. On Android the boolean is the
@@ -373,17 +444,35 @@ export default function HomeScreen() {
   // Prefetch messages for the user's own active beacon so tapping
   // "Open my beacon details" renders chat instantly from cache.
   usePrefetchBeaconMessages([myActiveBeacon?.id]);
+  // The share link is made as soon as the beacon is lit, not when Share is tapped: making it is
+  // a server round trip, and the sheet used to sit on "Making the link…" the first time.
+  useEffect(() => {
+    const uid = auth.currentUser?.uid;
+    if (isLit === true && myActiveBeacon?.id && uid) void getBeaconShareUrl(uid, myActiveBeacon.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isLit, myActiveBeacon?.id]);
   // Live "who's going" for my lit beacon (the going line under the chat button).
   const myGoing = useBeaconGoing(isLit ? myActiveBeacon?.id : null, auth.currentUser?.uid);
   // Friends' messages in my beacon's chat I haven't opened yet (the badge on the Chat pill).
   const myUnread = useUnreadCount(isLit ? myActiveBeacon?.id : null);
+  // Unread entries in the notifications list (the bell, top right). Settings can hide the dot
+  // ("Show notifications count", Profiles/{uid}.showNotifyCount); the bell and the list stay.
+  const unreadCount = useUnreadActivity(user?.uid);
+  const unreadActivity = profile?.showNotifyCount === false ? 0 : unreadCount;
 
   // The real people the scene shows (The Beacons' chain): the friends going (RSVP'd or rallying)
   // to my lit beacon; nobody while it's out. Memoized on content so
   // a same-people snapshot doesn't re-render the scene.
-  const peopleKey = isLit ? myGoing.going.map((g) => `${g.uid}:${g.name}:${g.rally ? 1 : 0}`).join('|') : '';
+  // The welcome tour's practice light gets answered too (practiceAnswered, below): the same
+  // sample friends the rest of the tour is about say they're in, a beat apart.
+  const peopleKey = practiceLit
+    ? `practice:${practiceAnswered.join('|')}`
+    : isLit ? myGoing.going.map((g) => `${g.uid}:${g.name}:${g.rally ? 1 : 0}`).join('|') : '';
   const scenePeople = useMemo<ScenePerson[]>(
-    () => (isLit ? myGoing.going.map((g) => ({ id: g.uid, name: g.name, rally: g.rally })) : []),
+    () =>
+      practiceLit
+        ? practiceAnswered.map((name) => ({ id: `practice-${name}`, name }))
+        : isLit ? myGoing.going.map((g) => ({ id: g.uid, name: g.name, rally: g.rally })) : [],
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [peopleKey]
   );
@@ -431,6 +520,7 @@ export default function HomeScreen() {
   }, [params.beaconId, params.messageId]);
 
   // Friend groups state for scheduler
+  const optsRestoredRef = useRef(false);
   const [groups, setGroups] = useState<FriendGroup[]>([]);
   const [selectedGroupIds, setSelectedGroupIds] = useState<string[]>([]);
   const [loadingGroups, setLoadingGroups] = useState(false);
@@ -441,7 +531,7 @@ export default function HomeScreen() {
   const [friendPickerOpen, setFriendPickerOpen] = useState(false);
   const { friends: myFriends, loading: loadingFriends } = useFriends(
     user?.uid ?? null,
-    optionsRendered || selectedFriendUids.length > 0
+    true // always: the light confirmation names who will be notified
   );
   const friendNameOf = (uid: string) => {
     const f = myFriends.find((x) => x.uid === uid);
@@ -577,6 +667,16 @@ export default function HomeScreen() {
           // Server-set once the beacon has been relit (it only announces a beacon once): arms the
           // hidden stoke. Cleared server-side when used.
           setMyStokeReady(activeDoc.data?.stokeReady === true);
+          // The server's word on when (and whether) this light notifies: see the forgiveness window.
+          // As a LENGTH (notifyAt - litAt), not a moment: the phone's clock may not match the server's.
+          {
+            const na = getMillis(activeDoc.data?.notifyAt) || 0;
+            const la = getMillis(activeDoc.data?.litAt) || 0;
+            setNotifyWaitMs(na && la && na > la ? na - la : 0);
+            litAtMsRef.current = la;
+          }
+          setNotifyAtMs(getMillis(activeDoc.data?.notifyAt) || 0);
+          setNotifyHeld(activeDoc.data?.notifyHeld === true);
           // Mirror the doc's groups EXACTLY, including the tutorial test group. Filtering test out
           // here made the sheet lie: a deliberately test-scoped beacon showed no group selected, and
           // the next save silently wrote groupIds [] (= all friends).
@@ -595,6 +695,25 @@ export default function HomeScreen() {
           setMyStokeReady(false);
         }
 
+        // Nothing lit and nothing planned on the first look: bring back the options this device
+        // last used (see LAST_OPTS_KEY), once per mount. A doc, when there is one, is the truth.
+        if (!optsRestoredRef.current) {
+          optsRestoredRef.current = true;
+          if (!activeDoc && !plannedSoonest) {
+            AsyncStorage.getItem(`${LAST_OPTS_KEY}:${user.uid}`)
+              .then((raw) => {
+                const o = raw ? JSON.parse(raw) : null;
+                if (!o || startOfDay(new Date(Number(o.at || 0))).getTime() !== startOfDay(new Date()).getTime()) return;
+                const strs = (v: any): string[] => (Array.isArray(v) ? v.filter((x: any) => typeof x === 'string') : []);
+                setSelectedGroupIds(strs(o.groupIds));
+                setSelectedFriendUids(strs(o.friendUids));
+                if (typeof o.message === 'string' && o.message.trim()) setPlannedMessage(o.message.trim());
+                if (typeof o.timeHHmm === 'string') setPlannedTimeHHmm(o.timeHHmm);
+              })
+              .catch(() => {});
+          }
+        }
+
         if (plannedSoonest) {
           const stMs = getMillis(plannedSoonest.data?.startAt);
           setNextPlannedDate(new Date(stMs));
@@ -604,7 +723,7 @@ export default function HomeScreen() {
             (typeof plannedSoonest.data?.details === 'string' &&
               plannedSoonest.data.details.trim()) ||
             DEFAULT_BEACON_MESSAGE;
-          setPlannedMessage(msg);
+          setPlannedMessage(lastingNote(msg));
           setPlannedTimeHHmm(
             typeof plannedSoonest.data?.timeHHmm === 'string' ? plannedSoonest.data.timeHHmm : null,
           );
@@ -726,6 +845,17 @@ export default function HomeScreen() {
 
         setGroups(arr);
         setLoadingGroups(false);
+        // A remembered selection can name a group that has since been deleted: lighting to it
+        // would reach nobody while looking chosen. Drop those, on a server-confirmed list only
+        // (a cold offline cache is empty and would wrongly drop everything). The test group is
+        // created in the background and may not be listed yet, so it always stays.
+        if (!snap.metadata.fromCache) {
+          const live = new Set(arr.map((g) => g.id));
+          setSelectedGroupIds((prev) => {
+            const next = prev.filter((id) => live.has(id) || id.endsWith('__tutorial_test'));
+            return next.length === prev.length ? prev : next;
+          });
+        }
       },
       () => {
         setGroups([]);
@@ -734,6 +864,20 @@ export default function HomeScreen() {
     );
     return () => unsub();
   }, []);
+
+  // Everything the sheet saves, as one comparable string. With availability on, the Day and Time
+  // fields only compose the next option to add, so they are not part of what gets saved.
+  const sheetKeyOf = (
+    dayOff: number, hour: string, minute: string, meridiem: 'AM' | 'PM', msg: string,
+    on: boolean, opts: TimeOption[], gids: string[], fuids: string[],
+  ) =>
+    JSON.stringify([
+      on ? null : [dayOff, hour.trim() ? buildTimeHHmm(hour, minute, meridiem) : minute.trim() ? 'minutes only' : null],
+      (msg || '').trim() || DEFAULT_BEACON_MESSAGE,
+      on ? opts.map((o) => [o.dayMs, o.timeHHmm]) : null,
+      [...gids].sort(),
+      [...fuids].sort(),
+    ]);
 
   // open options with prefill
   const openOptions = () => {
@@ -749,10 +893,13 @@ export default function HomeScreen() {
       srcTime = myActiveBeacon.timeHHmm ?? null;
     } else if (nextPlannedDate) {
       srcDate = startOfDay(nextPlannedDate);
-      srcMsg = plannedMessage || DEFAULT_BEACON_MESSAGE;
+      srcMsg = plannedNote || DEFAULT_BEACON_MESSAGE;
       srcTime = plannedTimeHHmm;
     } else {
+      // Nothing lit or planned: start from what was last used (kept across launches).
       srcDate = baseToday;
+      srcMsg = plannedNote || DEFAULT_BEACON_MESSAGE;
+      srcTime = plannedTimeHHmm;
     }
 
     let diffDays = Math.round((srcDate.getTime() - baseToday.getTime()) / (24 * 3600 * 1000));
@@ -777,6 +924,11 @@ export default function HomeScreen() {
       setTimeMeridiem('PM');
     }
 
+    sheetOpenKeyRef.current = sheetKeyOf(
+      diffDays, parsedTime?.hour ?? '', parsedTime?.minute ?? '', parsedTime?.meridiem ?? 'PM', srcMsg,
+      !!openPoll, openPoll ? openPoll.options : [], selectedGroupIds, selectedFriendUids,
+    );
+    savingOptionsRef.current = 0; // a fresh sheet is never blocked by an old save still on its way
     setOptionsOpen(true);
   };
 
@@ -821,28 +973,71 @@ export default function HomeScreen() {
 
   // Safety net: any beacon written while a tour runs is test-scoped no matter what the selection
   // says. (The welcome tour's practice light writes nothing, so this should never matter.)
+  // NOT on the tour's last step (tourScopedRef): there the light and the Beacon options save are
+  // REAL and carry the audience the user actually chose, "test" included if they picked it.
   const tourSafeGroupIds = (): string[] => {
     const uid = auth.currentUser?.uid;
-    if (isActive && uid) return [`${uid}__tutorial_test`];
+    if (tourScopedRef.current && uid) return [`${uid}__tutorial_test`];
     return selectedGroupIds;
   };
   // Same safety net for the individually picked friends: a tour-time write invites nobody.
-  const tourSafeFriendUids = (): string[] => (isActive ? [] : selectedFriendUids);
+  const tourSafeFriendUids = (): string[] => (tourScopedRef.current ? [] : selectedFriendUids);
 
   // ---- Onboarding (components/tutorial/setupTour.tsx) ----
   // Welcome step 1 invites a PRACTICE light: tapping the beacon on that step lights it locally only
   // (fire, sound, haptic; no beacon doc is written, nobody is notified) and it goes out when the step
-  // ends. fireLit drives every fire/scene layer below.
+  // ends. fireLit drives every fire/scene layer below. It works the same when the REAL beacon is
+  // lit: the step shows it unlit, the tap is practice, and the real fire is back once the step ends.
   const welcomeCtxRef = useRef<WelcomeBeaconCtx | null>(null);
   useEffect(() => {
     if (!onWelcomeBeacon) setPracticeLit(false);
   }, [onWelcomeBeacon]);
+  // The practice light is ANSWERED, like a real one: Maya, then Sam, say they're in. On skins that
+  // show people their fires catch in the scene; on every skin the step's text says so.
+  useEffect(() => {
+    if (!practiceLit) { setPracticeAnswered([]); return; }
+    const t1 = setTimeout(() => { selection(); setPracticeAnswered(['Maya']); }, 1800);
+    const t2 = setTimeout(() => { selection(); setPracticeAnswered(['Maya', 'Sam']); }, 3300);
+    return () => { clearTimeout(t1); clearTimeout(t2); };
+  }, [practiceLit]);
   useEffect(() => {
     if (onWelcomeBeacon && welcomeCtxRef.current) {
-      updateStepById(WELCOME_BEACON_ID, makeWelcomeBeaconStep(welcomeCtxRef.current, practiceLit));
+      updateStepById(WELCOME_BEACON_ID, makeWelcomeBeaconStep(welcomeCtxRef.current, practiceLit, practiceAnswered));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [practiceLit]);
+  }, [practiceLit, practiceAnswered.length]);
+  // The tour's Share step, with a real beacon burning: its Share button opens the real sheet.
+  useEffect(() => onTourShare(() => setShareOpen(true)), []);
+
+  // The tour's last step leaves all of Home live, Beacon options included. While that sheet is
+  // open the tour's text box would sit on top of it, so it is taken off the screen and comes back
+  // when the sheet closes. The sheet then rings its "test" chip (the step's "want to try it
+  // first?") and brings it into view.
+  // (Same for a beacon chat or the share sheet opened from this step: the box steps aside.)
+  const finaleSheetOpen = onFinale && optionsOpen;
+  const finaleCovered = finaleSheetOpen || (onFinale && !!selectedBeacon) || (isActive && shareOpen);
+  const testChipRef = useRef<View | null>(null);
+  useEffect(() => {
+    setTourHidden(finaleCovered);
+    return () => setTourHidden(false);
+  }, [finaleCovered, setTourHidden]);
+  useEffect(() => {
+    if (finaleSheetOpen) scrollSheetFieldIntoView(testChipRef);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [finaleSheetOpen]);
+
+  // The first time someone leaves the tour early they land here and the "?" button is pointed
+  // at for a few seconds (lib/helpHint; setupTour asks for it).
+  const [helpHint, setHelpHint] = useState(false);
+  useEffect(() => {
+    let t: ReturnType<typeof setTimeout> | null = null;
+    const off = onHelpHint(() => {
+      setHelpHint(true);
+      if (t) clearTimeout(t);
+      t = setTimeout(() => setHelpHint(false), 3200);
+    });
+    return () => { off(); if (t) clearTimeout(t); };
+  }, []);
 
   // The one-time "who will see this" confirm (first beacon lit after the tour) arms when it closes.
   const firstTourDoneRef = useRef(false);
@@ -857,15 +1052,56 @@ export default function HomeScreen() {
     return () => { mounted = false; };
   }, []);
 
+  // Spotlight headroom over the structure box: the solid flame body tops out at roughly
+  // 170*flameScale px above the seat, which sits 180*origin below the box top. Flameless skins
+  // keep 70.
+  const holePadTop =
+    skin.fire === 'flame' || skin.fire === 'print' || skin.fire === 'pyre'
+      ? Math.max(70, Math.ceil(170 * skin.flameScale - 180 * skin.origin) + 40) // +40: tip + glow stay inside the ring
+      : 70;
+
+  // Beacon options is set to the test group only: this light notifies nobody.
+  const finaleTest =
+    !!user?.uid && selectedGroupIds.length === 1 && selectedGroupIds[0] === `${user.uid}__tutorial_test` && selectedFriendUids.length === 0;
+
+  // The setup tour ENDS on this beacon (setupTour's finale): keep it told whether the real beacon is
+  // lit and how much headroom the flame needs, and refresh the step if it's the one showing.
+  useEffect(() => {
+    setFinaleBeacon({ lit: isLit === true, holePadTop, test: finaleTest, ownNote: plannedMessage !== DEFAULT_BEACON_MESSAGE });
+    if (tourActiveRef.current) updateStepById(FINALE_ID, makeFinaleStep(onboarding.allDone));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isLit, holePadTop, finaleTest, plannedMessage]);
+
+  // SETUP'S LAST STEP, for somebody getting set up (not a replay): the beacon goes out with "Hi! I
+  // just joined BeKin!" unless they wrote a note of their own. Derived, never stored: it is this
+  // light's note only, so nothing has to be undone when the step is left, and a beacon doc
+  // arriving from the server cannot write over it. (lastingNote keeps it out of later lights.)
+  const joinedFinale = onFinale && finaleIsFirstRun() && isLit !== true;
+  const plannedNote = joinedFinale && plannedMessage === DEFAULT_BEACON_MESSAGE ? JOINED_MESSAGE : plannedMessage;
+
+  // ...and lighting it there IS the finish. The tour gets out of the way at once so the beacon can
+  // be watched catching, and with a friend to see it a small "complete" goes over the fire.
+  const [setupDone, setSetupDone] = useState<{ key: number; label: string }>({ key: 0, label: '' });
+  const wasLitRef = useRef(isLit);
+  // Setup finished on a step other than lighting (the beacon was already lit): same small pill.
+  useEffect(() => onSetupComplete(() => setSetupDone((d) => ({ key: d.key + 1, label: 'Setup complete 🎉' }))), []);
+  useEffect(() => {
+    const was = wasLitRef.current;
+    wasLitRef.current = isLit;
+    if (isLit !== true || was !== false || !onFinale) return;
+    // "Setup complete" only when it is: someone who skipped past notifications still has the bar.
+    const label = !finaleIsFirstRun()
+      ? 'Tutorial complete 🎉'
+      : onboarding.allDone
+        ? 'Setup complete 🎉'
+        : 'Beacon lit 🎉';
+    endTour(true);
+    if (onboarding.hasAnyFriend) setSetupDone((d) => ({ key: d.key + 1, label }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isLit]);
+
   const beginWelcome = (isReplay: boolean) => {
-    // Spotlight headroom over the structure box: the solid flame body tops out at roughly
-    // 170*flameScale px above the seat, which sits 180*origin below the box top. Flameless skins
-    // keep 70.
-    const holePadTop =
-      skin.fire === 'flame' || skin.fire === 'print' || skin.fire === 'pyre'
-        ? Math.max(70, Math.ceil(170 * skin.flameScale - 180 * skin.origin) + 40) // +40: tip + glow stay inside the ring
-        : 70;
-    const ctx: WelcomeBeaconCtx = { tapNoun: skin.tap.noun, holePadTop, alreadyLit: !!isLit };
+    const ctx: WelcomeBeaconCtx = { tapNoun: skin.tap.noun, holePadTop };
     welcomeCtxRef.current = ctx;
     setOptionsOpen(false);
     startWelcome({ ...ctx, isReplay, onClose: () => { firstTourDoneRef.current = true; } });
@@ -876,6 +1112,8 @@ export default function HomeScreen() {
   // for an already-set-up user (username + friend + notifications) on a fresh install: their
   // device flags are wiped but they don't need onboarding thrown at them again.
   const [pendingAutoStart, setPendingAutoStart] = useState(false);
+  // The "want the tour?" ask for someone a beacon link dropped straight into a chat.
+  const [tourOffer, setTourOffer_] = useState<TourOffer>({ state: 'none' });
   const autoPopDecidedRef = useRef(false);
   useEffect(() => {
     let cancelled = false;
@@ -891,8 +1129,18 @@ export default function HomeScreen() {
       const [done, introShown] = await Promise.all([getSeen('beacon'), getSeen('beacon_intro')]);
       if (cancelled) return;
       if (!done && !introShown) {
-        setPendingAutoStart(true);
+        // A shared-beacon link may be about to open that beacon's chat: wait until that is known.
+        // Those people go straight to the chat and are OFFERED the tour later (lib/tourOffer).
+        await inviteArrivalSettled();
+        const uid = auth.currentUser?.uid;
+        const offer = uid ? await getTourOffer(uid) : { state: 'none' as const };
+        if (cancelled) return;
         setSeen('beacon_intro');
+        if (offer.state === 'none') setPendingAutoStart(true);
+        else setTourOffer_(offer);
+      } else {
+        const uid = auth.currentUser?.uid;
+        if (uid) getTourOffer(uid).then((o) => !cancelled && setTourOffer_(o));
       }
     })();
     return () => {
@@ -900,6 +1148,24 @@ export default function HomeScreen() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [onboarding.loaded]);
+
+  // Ask once they have had TOUR_OFFER_AFTER_MS on Home with no chat, sheet or tour in the way (the
+  // clock restarts whenever one opens). "Later" asks again from the next day; "Stop asking" ends it.
+  const offerDue = tourOffer.state === 'pending' || (tourOffer.state === 'later' && Date.now() >= (tourOffer.at ?? 0));
+  useEffect(() => {
+    const uid = user?.uid;
+    if (!uid || !offerDue || !isFocused || isActive || selectedBeacon || optionsOpen || shareOpen) return;
+    const t = setTimeout(() => {
+      const settle = (next: TourOffer) => { setTourOffer_(next); void setTourOffer(uid, next); };
+      Alert.alert('Want a quick tour?', 'A short walkthrough of how BeKin works.', [
+        { text: 'Stop asking', style: 'destructive', onPress: () => settle({ state: 'stopped' }) },
+        { text: 'Later', style: 'cancel', onPress: () => settle({ state: 'later', at: tomorrowMs() }) },
+        { text: 'Take the tour', onPress: () => { settle({ state: 'stopped' }); beginWelcome(false); } },
+      ]);
+    }, TOUR_OFFER_AFTER_MS);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.uid, offerDue, isFocused, isActive, !!selectedBeacon, optionsOpen, shareOpen]);
 
   // A new account's username is assigned in the background at first launch (lib/autoUsername). Hold
   // the auto-shown tour until that has landed (or clearly isn't going to), so setup doesn't open
@@ -931,6 +1197,9 @@ export default function HomeScreen() {
   // them (receivers who skip the tour and never light a beacon were never asked). Once they have a
   // friend and the OS can still prompt, ask, at most every 3 days. Skipped while a tour runs (it has
   // its own notifications step) and when permission is already settled either way.
+  // hasFriend = a friend of the user's OWN. Brian added through the "Add Brian" button is apart
+  // (onboarding.onlyStarterFriend / hasAnyFriend): he can see a beacon, but the nudges to bring
+  // the user's own people stay on.
   const hasFriend = onboarding.steps.find((st) => st.key === 'friend')?.done ?? false;
   const notifSettled = onboarding.steps.find((st) => st.key === 'notifications')?.done ?? true;
   useEffect(() => {
@@ -994,51 +1263,118 @@ export default function HomeScreen() {
   }, [optionsOpen, optionsAnim, reduceMotion, isActive]);
 
   // Android hardware back closes the sheet instead of leaving the screen.
+  const closeOptionsRef = useRef<() => void>(() => {});
   useEffect(() => {
     if (!optionsOpen) return;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      setOptionsOpen(false);
+      closeOptionsRef.current(); // saves, like the X and the backdrop
       return true;
     });
     return () => sub.remove();
   }, [optionsOpen]);
 
+  // "Maya, Jordan, Sam and 2 more": who an all-friends light reaches, by name.
+  const allFriendsLine = (): string => {
+    const names = myFriends.map((f) => friendNameOf(f.uid)).filter(Boolean);
+    if (!names.length) return 'All of your friends';
+    if (names.length <= 4) return names.join(', ');
+    return `${names.slice(0, 3).join(', ')} and ${names.length - 3} more`;
+  };
+
   // toggle (off/on)
   // Describe WHO a beacon lit right now would reach, for the one-time post-tour confirmation.
-  const describeAudience = (): { title: string; message: string } => {
+  // THE RULES, said wherever a light is confirmed (Brian, 2026-11-30: say what the limit is and how
+  // many are used). Mirrors functions/src/index.ts: each friend can get NOTIFY_LIMIT beacon
+  // notifications a day from me (relights count), and a 15 second undo only when 5 or more
+  // friends would be told.
+  const audienceUids = (): string[] => {
+    if (selectedGroupIds.length === 0 && selectedFriendUids.length === 0) return myFriends.map((f) => f.uid);
+    const set = new Set<string>(selectedFriendUids);
+    groups.filter((g) => selectedGroupIds.includes(g.id)).forEach((g) => g.memberUids.forEach((u) => set.add(u)));
+    return Array.from(set);
+  };
+  const sentTo = (uid: string): number => (notifySent[uid] ?? []).filter((t) => t > Date.now() - 24 * 3_600_000).length;
+  /** Where this selection stands against the limit. */
+  const limitState = () => {
+    const uids = audienceUids();
+    const atLimit = uids.filter((u) => sentTo(u) >= NOTIFY_LIMIT);
+    const open = uids.filter((u) => sentTo(u) < NOTIFY_LIMIT);
+    const most = open.reduce((m, u) => Math.max(m, sentTo(u)), 0); // the furthest-along friend still open
+    return { uids, atLimit, open, most };
+  };
+  const notifyRules = (): string => {
+    const { atLimit, open, most } = limitState();
+    const lines: string[] = [];
+    if (most + 1 >= NOTIFY_LIMIT) {
+      lines.push(`This is notification ${NOTIFY_LIMIT} of ${NOTIFY_LIMIT} today for these friends. After this you can't notify them again until tomorrow.`);
+    } else {
+      lines.push(`You can notify a friend ${NOTIFY_LIMIT} times a day. This is ${most + 1} of ${NOTIFY_LIMIT} for these friends.`);
+    }
+    if (atLimit.length) {
+      lines.push(`${atLimit.length === 1 ? friendNameOf(atLimit[0]) + ' has' : `${atLimit.length} of them have`} already had ${NOTIFY_LIMIT} from you today and won't get this one.`);
+    }
+    if (open.length >= UNDO_MIN_FRIENDS) lines.push(`They are notified after ${UNDO_WAIT_S} seconds, so you can undo.`);
+    return lines.join('\n\n');
+  };
+  const SEES_AND_NOTIFIED = 'WILL SEE IT AND GET A NOTIFICATION';
+  const describeAudience = (forDay?: Date): LightAsk => {
     const me = auth.currentUser?.uid;
     const testId = me ? `${me}__tutorial_test` : null;
     const onlyTest =
       !!testId && selectedGroupIds.length === 1 && selectedGroupIds[0] === testId && selectedFriendUids.length === 0;
+    const person = (uid: string) => ({ name: friendNameOf(uid), muted: sentTo(uid) >= NOTIFY_LIMIT });
     if (onlyTest) {
       return {
         title: 'This is a test beacon',
-        message:
+        test: true,
+        people: [],
+        lines: [
           'Your beacon is set to your test group, so no friends will be notified. Open Beacon options and deselect the test group to send your beacon to all friends. Or add a friend group to send it to just them.',
+        ],
       };
     }
-    // Same doc the light path writes (deterministic per day): already announced = a relight.
-    const day = nextPlannedDate ? startOfDay(nextPlannedDate) : startOfDay(new Date());
-    const dayId = `${me}_${day.getFullYear()}${String(day.getMonth() + 1).padStart(2, '0')}${String(day.getDate()).padStart(2, '0')}`;
-    if (me && announcedIds.has(dayId)) {
-      return {
-        title: 'Relight your beacon?',
-        message: "Your friends were notified when you first lit it, so they won't get another notification.",
-      };
+    // Everyone this beacon is for is at the limit: it still shows in the app, nobody is pinged.
+    {
+      const { uids, open } = limitState();
+      if (uids.length > 0 && open.length === 0) {
+        return {
+          title: 'Light without notifying?',
+          peopleLabel: 'WILL SEE IT IN THE APP, NO NOTIFICATION',
+          people: uids.map(person),
+          lines: [
+            `You have already notified these friends ${NOTIFY_LIMIT} times today, which is the limit. Your beacon will show in the app, but nobody gets a notification. Choosing different friends in Beacon options notifies anyone you haven't reached ${NOTIFY_LIMIT} times.`,
+          ],
+        };
+      }
     }
     // No friends on BeKin yet: nobody in the app will see it, so don't claim "all your friends
     // will". Lighting it is still worth it, because it can be shared out (the share sheet opens).
-    if (onboarding.loaded && !hasFriend) {
+    if (onboarding.loaded && !onboarding.hasAnyFriend) {
       return {
         title: 'Light your beacon?',
-        message:
-          "You don't have friends on BeKin yet, so nobody will see it in the app. Light it, then share it: people can open it and say they're in without the app.",
+        people: [],
+        lines: [
+          "You don't have friends on BeKin yet, so nobody will see it in the app. Light it, then share it: people can open a web page and RSVP there, no app needed.",
+        ],
+      };
+    }
+    // Only Brian, through the "Add Brian" button: he can see it, nobody of the user's own can.
+    if (onboarding.loaded && onboarding.onlyStarterFriend) {
+      return {
+        title: 'Light your beacon?',
+        peopleLabel: 'CAN SEE IT IN THE APP',
+        people: myFriends.map((f) => person(f.uid)),
+        lines: [
+          'Brian is the only one who can see it in the app so far. Light it, then share it: people can open a web page and RSVP there, no app needed.',
+        ],
       };
     }
     if (selectedGroupIds.length === 0 && selectedFriendUids.length === 0) {
       return {
         title: 'Light beacon for all friends?',
-        message: 'All of your friends will see this beacon and get a notification. Pick a friend group in Beacon options to share it with just some of them.',
+        peopleLabel: SEES_AND_NOTIFIED,
+        people: myFriends.map((f) => person(f.uid)),
+        lines: ['Pick a friend group in Beacon options to share it with just some of them.', ...notifyRules().split('\n\n')],
       };
     }
     const names = [
@@ -1047,9 +1383,24 @@ export default function HomeScreen() {
     ].join(', ');
     return {
       title: `Light beacon for ${names}?`,
-      message: `Only ${names} will see this beacon and get a notification.`,
+      peopleLabel: SEES_AND_NOTIFIED,
+      people: audienceUids().map(person),
+      lines: notifyRules().split('\n\n'),
     };
   };
+
+  // The confirmation itself (components/LightConfirm): what is asked, and what a yes runs.
+  const [lightAsk, setLightAsk] = useState<(LightAsk & { run: () => void }) | null>(null);
+  const askToLight = (a: LightAsk, run: () => void, what?: { day: Date; timeHHmm: string | null; note: string; open?: boolean }) => {
+    const when = what ? (what.open ? 'Time is open: friends mark what works' : beaconWhen({ startAt: what.day, timeHHmm: what.timeHHmm })) : undefined;
+    setLightAsk({ ...a, when, note: what?.note || undefined, run });
+  };
+  const plannedWhat = () => ({
+    day: nextPlannedDate ? startOfDay(nextPlannedDate) : startOfDay(new Date()),
+    timeHHmm: plannedTimeHHmm ?? null,
+    note: plannedNote || DEFAULT_BEACON_MESSAGE,
+    open: myTimePoll?.status === 'open',
+  });
 
   // Re-entrancy guard: without it, a queued double-confirm (two rapid Light taps) ran the write twice
   // and could create two active beacons. Set at the top, cleared in finally; the structure onPress and
@@ -1057,6 +1408,155 @@ export default function HomeScreen() {
   // single tap) plus mirrored state so the structure button can disable itself.
   const toggleBusyRef = useRef(false);
   const [toggleBusy, setToggleBusy] = useState(false);
+
+  // What follows any light (the tap, or "Light it now" in Beacon options).
+  // FEW_FRIENDS: below this many friends of their own, a lit beacon also offers to be shared out.
+  const isLitRef = useRef(isLit);
+  isLitRef.current = isLit;
+  const shareTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (shareTimerRef.current) clearTimeout(shareTimerRef.current); }, []);
+  // Kept on this device so the next light starts from the same audience and note (LAST_OPTS_KEY).
+  // The share offer held back by the tour (see openShareSoon): it opens once the tour is gone.
+  const shareAfterTourRef = useRef(false);
+  useEffect(() => {
+    if (isActive || !shareAfterTourRef.current) return;
+    shareAfterTourRef.current = false;
+    const t = setTimeout(() => { if (isLitRef.current === true) setShareOpen(true); }, 500);
+    return () => clearTimeout(t);
+  }, [isActive]);
+  const rememberOptions = (msg0: string, timeHHmm: string | null, day: Date) => {
+    const msg = lastingNote(msg0);
+    const me = auth.currentUser?.uid;
+    if (!me || tourScopedRef.current) return; // a tour's writes are test-scoped, not a choice
+    AsyncStorage.setItem(
+      `${LAST_OPTS_KEY}:${me}`,
+      JSON.stringify({
+        groupIds: selectedGroupIds,
+        friendUids: selectedFriendUids,
+        message: msg,
+        timeHHmm,
+        dayMs: startOfDay(day).getTime(),
+        at: Date.now(),
+      })
+    ).catch(() => {});
+  };
+
+  // The forgiveness window: for FORGIVE_MS after a light that WILL notify people, the options card
+  // counts down and offers Undo. The server sends nothing until the window has passed.
+  // start = when this phone lit it; prevLit = the beacon's server litAt BEFORE this light, so a
+  // wait stamped by an earlier light (still on the doc for a moment) is not mistaken for this one's.
+  const [forgive, setForgive] = useState<{ id: string; until: number; start: number; prevLit: number; armed: boolean } | null>(null);
+  const [forgiveLeft, setForgiveLeft] = useState(0);
+  // A repeat light waits longer (or, past the daily cap, does not notify): the server stamps the
+  // real moment on the beacon, and the countdown follows it once it arrives.
+  // Most lights notify at once. The card only appears when the server says this light WAITS (5 or
+  // more friends: `armed`, counted from when this phone lit it so it can only end early) or was
+  // HELD by the daily limit (shown for a few seconds).
+  useEffect(() => {
+    setForgive((f) => {
+      if (!f || litAtMsRef.current === f.prevLit) return f;
+      if (notifyHeld) return f.armed ? f : { ...f, armed: true, until: Date.now() + 8000 };
+      if (!notifyWaitMs) return f;
+      const until = f.start + notifyWaitMs;
+      return !f.armed || Math.abs(f.until - until) > 1500 ? { ...f, until, armed: true } : f;
+    });
+  }, [notifyWaitMs, notifyAtMs, notifyHeld]);
+  useEffect(() => {
+    if (!forgive) return;
+    const tick = () => {
+      const left = Math.ceil((forgive.until - Date.now()) / 1000);
+      if (left <= 0) setForgive(null);
+      else setForgiveLeft(left);
+    };
+    tick();
+    const iv = setInterval(tick, 500);
+    return () => clearInterval(iv);
+  }, [forgive]);
+  useEffect(() => {
+    if (isLit === false) setForgive(null);
+  }, [isLit]);
+  const undoLight = async () => {
+    const f = forgive;
+    if (!f) return;
+    press();
+    setForgive(null);
+    if (shareTimerRef.current) clearTimeout(shareTimerRef.current);
+    const was = myActiveBeacon && myActiveBeacon.id === f.id ? myActiveBeacon : null;
+    try {
+      // Offline, the SDK neither resolves nor rejects: the beacon goes dark here while the server
+      // still sends at notifyAt. So "nobody is told" is only claimed once the server has the write.
+      // An open availability ask stays a saved plan (scheduled), so its times are still in Beacon options.
+      const write = updateDoc(doc(db, 'Beacons', f.id), { active: false, scheduled: myTimePoll?.status === 'open', updatedAt: serverTimestamp() });
+      const landed = await Promise.race([
+        write.then(() => true),
+        new Promise<boolean>((r) => setTimeout(() => r(false), 4000)),
+      ]);
+      if (!landed) {
+        write.catch(() => {});
+        Alert.alert(
+          "Can't reach BeKin",
+          "You look offline, so your beacon may not be out yet and friends may still be notified. It goes out as soon as you're back online."
+        );
+      }
+      // Same as putting it out by hand: the plan (its day, note and time) stays for the next light.
+      if (was) {
+        const d = startOfDay(was.startAt);
+        setNextPlannedDate(d);
+        setPlannedMessage(lastingNote(was.message || DEFAULT_BEACON_MESSAGE));
+        rememberOptions(was.message || DEFAULT_BEACON_MESSAGE, was.timeHHmm ?? null, d);
+      }
+    } catch {
+      Alert.alert('Error', 'Failed to put out your beacon. Tap it to try again.');
+    }
+  };
+
+  // How long the fire burns on its own before the share offer slides over it (1.8s cut the
+  // lighting short: Brian, 2026-12-01).
+  const SHARE_AFTER_LIGHT_MS = 3000;
+  const afterLight = (groupIdsWritten: string[], beaconId: string) => {
+    const me = auth.currentUser?.uid;
+    const isTestOnly = groupIdsWritten.length === 1 && groupIdsWritten[0] === `${me}__tutorial_test`;
+    track('beacon_lit', { has_friends: hasFriend, test: isTestOnly });
+    // Somebody will be told (not a test, not a relight the server stays quiet about): count it down.
+    if (!isTestOnly && !tourScopedRef.current && onboarding.hasAnyFriend) {
+      setForgive({ id: beaconId, until: Date.now() + FORGIVE_MS, start: Date.now(), prevLit: litAtMsRef.current, armed: false });
+    }
+    const openShareSoon = () => {
+      // After a beat, so the fire they just lit is seen burning before a sheet slides over it.
+      // Any notifications ask waits for the sheet to close (two modals can't stack).
+      if (shareTimerRef.current) clearTimeout(shareTimerRef.current);
+      shareTimerRef.current = setTimeout(() => {
+        if (isLitRef.current !== true) return;
+        // Lit on the tour's last step: the congrats has the screen. The sheet waits for Done.
+        if (tourActiveRef.current) shareAfterTourRef.current = true;
+        else setShareOpen(true);
+      }, SHARE_AFTER_LIGHT_MS);
+    };
+    const promptNotifs = () => {
+      // First-time creator might not have notification permission yet,
+      // prompt them so they actually receive friend RSVPs and comments.
+      maybePromptForBeaconNotifications();
+    };
+    if (!onboarding.loaded || tourScopedRef.current || isTestOnly) {
+      promptNotifs();
+    } else if (!hasFriend) {
+      // Lit with none of their own people on BeKin to see it: offer to share it out, every time.
+      openShareSoon();
+    } else if (onboarding.ownFriendCount < FEW_FRIENDS && me) {
+      // Only a friend or two will see it: offer to send it wider, but at most once every few days
+      // (a sheet over every light would be a nag). Otherwise the usual notifications ask.
+      const key = `${SHARE_OFFER_KEY}:${me}`;
+      AsyncStorage.getItem(key)
+        .then((v) => {
+          if (Date.now() - (Number(v) || 0) < SHARE_OFFER_EVERY_MS) return promptNotifs();
+          AsyncStorage.setItem(key, String(Date.now())).catch(() => {});
+          openShareSoon();
+        })
+        .catch(promptNotifs);
+    } else {
+      promptNotifs();
+    }
+  };
 
   // The actual write (light or extinguish), run after whichever confirmation the user sees.
   const performBeaconToggle = async () => {
@@ -1078,13 +1578,15 @@ export default function HomeScreen() {
             if (isLit && myActiveBeacon) {
               await updateDoc(doc(db, 'Beacons', myActiveBeacon.id), {
                 active: false,
-                scheduled: false,
+                // An open availability ask stays a saved plan, so its times are not lost.
+                scheduled: myTimePoll?.status === 'open',
                 updatedAt: serverTimestamp(),
               });
 
               const d = startOfDay(myActiveBeacon.startAt);
               setNextPlannedDate(d);
-              setPlannedMessage(myActiveBeacon.message || DEFAULT_BEACON_MESSAGE);
+              setPlannedMessage(lastingNote(myActiveBeacon.message || DEFAULT_BEACON_MESSAGE));
+              rememberOptions(myActiveBeacon.message || DEFAULT_BEACON_MESSAGE, myActiveBeacon.timeHHmm ?? null, d);
 
               const baseToday = startOfDay(new Date());
               let diffDays = Math.round((d.getTime() - baseToday.getTime()) / (24 * 3600 * 1000));
@@ -1125,8 +1627,8 @@ export default function HomeScreen() {
                 {
                   ownerUid: user.uid,
                   ownerName,
-                  message: plannedMessage || DEFAULT_BEACON_MESSAGE,
-                  details: plannedMessage || DEFAULT_BEACON_MESSAGE,
+                  message: plannedNote || DEFAULT_BEACON_MESSAGE,
+                  details: plannedNote || DEFAULT_BEACON_MESSAGE,
                   active: true,
                   scheduled: true,
                   createdAt: Timestamp.now(),
@@ -1144,17 +1646,8 @@ export default function HomeScreen() {
                 { merge: true }
               );
 
-              const isTestOnly = groupIdsWritten.length === 1 && groupIdsWritten[0] === `${user.uid}__tutorial_test`;
-              track('beacon_lit', { has_friends: hasFriend, test: isTestOnly });
-              if (onboarding.loaded && !hasFriend && !isActive && !isTestOnly) {
-                // Lit with nobody on BeKin to see it: go straight to sharing it out. The
-                // notifications ask waits until the sheet closes (two modals can't stack).
-                setShareOpen(true);
-              } else {
-                // First-time creator might not have notification permission yet,
-                // prompt them so they actually receive friend RSVPs and comments.
-                maybePromptForBeaconNotifications();
-              }
+              afterLight(groupIdsWritten, deterministicId);
+              rememberOptions(plannedNote || DEFAULT_BEACON_MESSAGE, timeHHmm, sd);
 
               const qDay = query(
                 beaconsRef,
@@ -1185,43 +1678,65 @@ export default function HomeScreen() {
 
   const toggleBeacon = () => {
     if (toggleBusyRef.current) return; // an in-flight toggle: ignore rapid re-taps
-    // Welcome step 1: a local practice light (see practiceLit). No confirm, no write.
-    if (onWelcomeBeacon && !isLit) {
-      if (!practiceLit) track('practice_light');
-      setPracticeLit((v) => !v);
+    // Welcome step 1: a local practice light (see practiceLit). No confirm, no write, and the
+    // real beacon (lit or not) is left exactly as it is.
+    if (onWelcomeBeacon) {
+      if (practiceLit) { setPracticeLit(false); return; }
+      // The same confirmation a real light gets, so the step shows what lighting is really like.
+      askToLight(
+        {
+          title: 'Light your beacon?',
+          test: true,
+          peopleLabel: 'EXAMPLE FRIENDS. NOBODY IS NOTIFIED',
+          people: [{ name: 'Maya' }, { name: 'Jordan' }, { name: 'Sam' }],
+          lines: [
+            'You confirm every light, so a stray tap never notifies anyone. This is where you check who it goes to.',
+            'This is a test beacon: no notifications are sent.',
+          ],
+        },
+        () => { track('practice_light'); setPracticeLit(true); }
+      );
       return;
     }
+    // The setup tour's last step sits on the beacon: tapping it lights for REAL, through the same
+    // path as any other light below (the finale is not tour-scoped, see tourScopedRef). The tour
+    // stays up: once the beacon is lit the step turns into the congrats with Done.
     if (isLit) {
-      Alert.alert('Extinguish Beacon', 'Are you sure you want to extinguish your beacon?', [
-        { text: 'Cancel', style: 'cancel' },
-        { text: 'Extinguish', style: 'destructive', onPress: performBeaconToggle },
-      ]);
+      const quiet = !!forgive && forgive.armed && !notifyHeld && forgive.until > Date.now();
+      const going = myGoing.going.map((g) => ({ name: g.name }));
+      setLightAsk({
+        title: 'Put out your beacon?',
+        out: true,
+        peopleLabel: going.length ? "SAID THEY'RE IN" : undefined,
+        people: going,
+        lines: quiet
+          ? ['Nobody has been notified yet. Put it out now and nobody will be.']
+          : describeAudience().test
+            ? ['This was a test beacon, so nobody saw it.']
+            : ['Friends stop seeing it. Relight it the same day and its chat and RSVPs are still there.'],
+        run: performBeaconToggle,
+      });
+      return;
+    }
+    // Nobody on BeKin to tell: there is nothing to confirm, so just light it. (The share sheet
+    // follows; it used to be a "nobody will see it" confirm, then the sheet, then a third ask.)
+    if (onboarding.loaded && !onboarding.hasAnyFriend) {
+      performBeaconToggle();
       return;
     }
     // First beacon lit AFTER the first tour: confirm who will see it, once. This is what warns a user
     // who skipped or rushed the tour before any real beacon reaches their friends.
     if (firstTourDoneRef.current && !audienceSeenRef.current) {
-      const a = describeAudience();
-      Alert.alert(a.title, a.message, [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Light beacon',
-          onPress: () => {
-            audienceSeenRef.current = true;
-            setSeen('beacon_audience_seen');
-            performBeaconToggle();
-          },
-        },
-      ]);
+      askToLight(describeAudience(), () => {
+        audienceSeenRef.current = true;
+        setSeen('beacon_audience_seen');
+        performBeaconToggle();
+      }, plannedWhat());
       return;
     }
     // Standard light confirm: reuse describeAudience() so it always shows WHO will see the beacon (not
     // just a static "Are you sure"), every time, not only on the one-time post-tour warning.
-    const a = describeAudience();
-    Alert.alert(a.title, a.message, [
-      { text: 'Cancel', style: 'cancel' },
-      { text: 'Light beacon', onPress: performBeaconToggle },
-    ]);
+    askToLight(describeAudience(), performBeaconToggle, plannedWhat());
   };
 
   // The hidden stoke (components/StokeModal): a long hold on the lit fire, only once the beacon has
@@ -1248,12 +1763,17 @@ export default function HomeScreen() {
     setPollOptions((cur) => sortOptions([...cur, { id: newOptionId(), ...o }]));
   };
 
-  // save options. Returns true if the save actually went through (so the tour can advance only then).
-  const saveBeaconOptions = async (): Promise<boolean> => {
-    press();
-    const user = auth.currentUser;
-    if (!user) return false;
+  // What gets saved: the listed times, plus a time typed in the fields but not yet added with the
+  // "Add" button (people type a time and leave; that time must not be lost).
+  const pollOptionsToSave = (): TimeOption[] => {
+    if (!pollOn || !timeHourInput.trim() || pollOptions.length >= MAX_TIME_OPTIONS) return pollOptions;
+    const o = composedOption();
+    if (!o || pollOptions.some((x) => sameOption(x, o))) return pollOptions;
+    return sortOptions([...pollOptions, { id: newOptionId(), ...o }]);
+  };
 
+  // The sheet's inputs are saveable (alerts and returns false when not).
+  const sheetInputsOk = (): boolean => {
     // Minutes are optional: an empty minute field means :00 (buildTimeHHmm fills it in).
     // Only minutes-without-an-hour is ambiguous enough to stop the save.
     const hTrim = timeHourInput.trim();
@@ -1263,11 +1783,25 @@ export default function HomeScreen() {
       return false;
     }
 
-    if (pollOn && pollOptions.length < 2) {
-      Alert.alert('Add another time', 'Give friends at least 2 options to vote on, or turn off voting.');
+    if (pollOn && pollOptionsToSave().length < 2) {
+      Alert.alert('Add another time', 'Give friends at least 2 times to choose from, or turn off Ask for availability.');
       return false;
     }
+    return true;
+  };
 
+  // save options. Returns true if the save actually went through (so the tour can advance only then).
+  // SAVE NEVER LIGHTS (Brian, 2026-11-24). `lightNow` is the sheet's separate "Light it now" button:
+  // the same write, lit, for someone who set a day and time and means to tell people now.
+  const saveBeaconOptions = async (lightNow = false): Promise<boolean> => {
+    if (savingOptionsRef.current) return false; // one save at a time
+    press();
+    const user = auth.currentUser;
+    if (!user) return false;
+    if (!sheetInputsOk()) return false;
+
+    const saveId = ++saveSeqRef.current;
+    savingOptionsRef.current = saveId;
     try {
       const base = startOfDay(new Date());
       const d = new Date(base);
@@ -1287,7 +1821,7 @@ export default function HomeScreen() {
       // A time poll replaces the day/time with its options (see openPollBeaconFields). Saving one does
       // NOT light the beacon (Brian, 2026-11-24): friends vote once he lights it. Turning voting off on an
       // open poll removes it; a decided poll is left alone as the record of what was picked.
-      const pollFields = pollOn ? openPollBeaconFields(pollOptions) : null;
+      const pollFields = pollOn ? openPollBeaconFields(pollOptionsToSave()) : null;
       const dropOpenPoll = !pollOn && myTimePoll?.status === 'open' ? { timePoll: deleteField() } : {};
 
       // allowedUids is intentionally NOT written (see the tap-to-light path): it embedded the owner's
@@ -1314,6 +1848,7 @@ export default function HomeScreen() {
         const mm = String(sd.getMonth() + 1).padStart(2, '0');
         const dd = String(sd.getDate()).padStart(2, '0');
         const deterministicId = `${user.uid}_${yyyy}${mm}${dd}`;
+        const groupIdsWritten = tourSafeGroupIds();
 
         await setDoc(
           doc(db, 'Beacons', deterministicId),
@@ -1323,13 +1858,14 @@ export default function HomeScreen() {
             message: (message || '').trim() || DEFAULT_BEACON_MESSAGE,
             details: (message || '').trim() || DEFAULT_BEACON_MESSAGE,
             // Saving is saving: it never lights the beacon, vote or not. Friends vote once it is lit.
-            active: false,
+            // Only the "Light it now" button (lightNow) writes it lit.
+            active: lightNow,
             scheduled: true,
             startAt: Timestamp.fromDate(sd),
             expiresAt: Timestamp.fromDate(ed),
-            createdAt: serverTimestamp(),
+            createdAt: lightNow ? Timestamp.now() : serverTimestamp(), // lit docs carry a concrete time, like the tap path
             updatedAt: serverTimestamp(),
-            groupIds: tourSafeGroupIds(), // tour-time saves are ALWAYS test-scoped
+            groupIds: groupIdsWritten, // tour-time saves are ALWAYS test-scoped
           friendUids: tourSafeFriendUids(),
             timeHHmm,
             ...dropOpenPoll,
@@ -1360,27 +1896,77 @@ export default function HomeScreen() {
         });
         if (ops.length) await Promise.all(ops);
 
-        // Scheduled-but-not-yet-active beacon: still a beacon they own, prompt
-        // for notifications if they haven't enabled them yet.
-        maybePromptForBeaconNotifications();
+        if (lightNow) {
+          afterLight(groupIdsWritten, deterministicId);
+        } else {
+          // Scheduled-but-not-yet-active beacon: still a beacon they own, prompt
+          // for notifications if they haven't enabled them yet.
+          maybePromptForBeaconNotifications();
+        }
       }
 
-      setOptionsOpen(false);
+      rememberOptions((message || '').trim() || DEFAULT_BEACON_MESSAGE, timeHHmm, sd);
+      // Unless the sheet was reopened while this save was still on its way (that one stays up).
+      if (savingOptionsRef.current === saveId) setOptionsOpen(false);
       return true;
     } catch (e: any) {
       if (__DEV__) console.error(e);
       Alert.alert('Error', e?.message || 'Failed to save options.');
       return false;
+    } finally {
+      if (savingOptionsRef.current === saveId) savingOptionsRef.current = 0;
     }
   };
 
   const handleSheetSave = async () => {
     await saveBeaconOptions();
   };
+  // "Light it now" (unlit only): save what's in the sheet AND light it, behind the same who-will-
+  // see-it confirm as tapping the beacon. Save on its own looked like it told people; it does not.
+  // The sheet (and the confirm) get out of the way BEFORE the write: the fire catches the moment the
+  // doc is written, and the whole point is to watch it catch.
+  const lightFromSheet = () => {
+    Keyboard.dismiss();
+    setOptionsOpen(false);
+    setTimeout(() => { void saveBeaconOptions(true); }, reduceMotion ? 120 : 420);
+  };
+  const handleSheetLight = () => {
+    if (!sheetInputsOk()) return;
+    if (onboarding.loaded && !onboarding.hasAnyFriend) {
+      lightFromSheet(); // nobody to tell, nothing to confirm
+      return;
+    }
+    // The day the sheet is about to save (a vote's first option day), for the relight check.
+    const day = startOfDay(new Date());
+    day.setDate(day.getDate() + dayOffset);
+    const forDay = pollOn && pollOptions.length ? new Date(Math.min(...pollOptions.map((o) => o.dayMs))) : day;
+    askToLight(describeAudience(forDay), lightFromSheet, {
+      day: forDay,
+      timeHHmm: buildTimeHHmm(timeHourInput, timeMinuteInput, timeMeridiem),
+      note: message.trim() || DEFAULT_BEACON_MESSAGE,
+      open: pollOn && pollOptions.length > 0,
+    });
+  };
+  // Cancel is the ONLY way out that discards.
   const handleSheetCancel = () => {
     tap();
     setOptionsOpen(false);
   };
+  // Every other way out (the X, the backdrop, hardware back) SAVES, through the same save as the
+  // Save button, so it never lights the beacon. Untouched, it just closes and writes nothing. With
+  // a save already on its way it just closes too: that save is the one that lands.
+  const closeOptionsSaving = () => {
+    tap();
+    if (savingOptionsRef.current) { setOptionsOpen(false); return; }
+    const key = sheetKeyOf(
+      dayOffset, timeHourInput, timeMinuteInput, timeMeridiem, message,
+      pollOn, pollOptions, selectedGroupIds, selectedFriendUids,
+    );
+    if (key === sheetOpenKeyRef.current) { setOptionsOpen(false); return; }
+    if (timeRangeError) { warning(); return; } // same as the Save button: off until the time is fixed
+    void saveBeaconOptions();
+  };
+  closeOptionsRef.current = closeOptionsSaving;
 
   // Loading baseline
   if (isLit === null) {
@@ -1510,8 +2096,8 @@ export default function HomeScreen() {
             <BeaconBonfireFlame skin={skin} active={fireLit} anchorX={beaconAnchor.x} anchorY={anchorY} measured={beaconAnchor.measured} focused={isFocused} />
           )}
           {(() => {
-            // Never in a dev build: dev accounts and simulators are rarely fully set up, and the bar is noise there.
-            const resumeVisible = !__DEV__ && onboarding.loaded && !onboarding.allDone && !isActive && !pendingAutoStart;
+            // Not in a dev build unless lib/devFresh's DEV_SETUP asks for a state to look at: dev accounts and simulators are rarely fully set up, and the bar is noise there.
+            const resumeVisible = (!__DEV__ || DEV_SETUP != null) && onboarding.loaded && !onboarding.allDone && !isActive && !pendingAutoStart;
             const banner = (
               <TutorialResumeBanner
                 visible={resumeVisible}
@@ -1529,9 +2115,26 @@ export default function HomeScreen() {
               ? <View style={styles.resumeBannerVerifyOffset}>{banner}</View>
               : banner;
           })()}
-          <View style={styles.beaconsWrap}>
+          {/* Out of the way while the tour is on the beacon (an open list covers the spotlight, and on
+              the last step it sits under the text box with its edges sticking out). */}
+          <View style={[styles.beaconsWrap, (onWelcomeBeacon || onFinale) && { opacity: 0 }]} pointerEvents={onWelcomeBeacon || onFinale ? 'none' : 'auto'}>
             <FriendsBeaconsList onSelect={setSelectedBeacon} showExampleWhenEmpty />
           </View>
+          {/* Notifications bell: the top right corner of Home. A dot when something is unread. Hidden
+              while a tour runs (coach marks stay uncluttered), like the help button. */}
+          {!isActive && (
+            <Pressable
+              onPress={() => { tap(); router.push('/activity'); }}
+              hitSlop={10}
+              // Below the setup bar while it shows (the bar owns the top edge), else the corner.
+              style={[styles.bellBtn, (!__DEV__ || DEV_SETUP != null) && onboarding.loaded && !onboarding.allDone && !pendingAutoStart && { top: 62 }]}
+              accessibilityRole="button"
+              accessibilityLabel={unreadActivity > 0 ? `Notifications, ${unreadActivity} new` : 'Notifications'}
+            >
+              <Ionicons name={unreadActivity > 0 ? 'notifications' : 'notifications-outline'} size={21} color={EMBER_TEXT} />
+              {unreadActivity > 0 && <View style={styles.bellDot} />}
+            </Pressable>
+          )}
 
           {/* marginBottom inline: BottomBar is 64 + max(insets.bottom, 8) tall on-device (99 on
               notched phones). The +8 is the only gap kept above it: enough that the options card's
@@ -1557,6 +2160,18 @@ export default function HomeScreen() {
                     <Ionicons name="help-circle" size={28} color={colors.primary} />
                   </Pressable>
                 )}
+                {/* After a first early exit from the tour: a ring on the real button and a short
+                    label, for a few seconds. Takes no touches, so the page stays usable. */}
+                {!isActive && helpHint && (
+                  <>
+                    <View pointerEvents="none" style={[styles.helpBtn, styles.helpHintBox]}>
+                      <PulseRing color={colors.primary} inset={-6} />
+                    </View>
+                    <View pointerEvents="none" style={[styles.helpHintLabel, { backgroundColor: colors.primary }]}>
+                      <Text style={styles.helpHintTxt} numberOfLines={1}>Find the tutorial here</Text>
+                    </View>
+                  </>
+                )}
 
                 {/* Wacky Wednesday: Wednesdays only, stacked just above the help button. Hidden
                     while a tour runs, like the help button, so coach marks stay uncluttered. */}
@@ -1577,7 +2192,7 @@ export default function HomeScreen() {
               {/* Fixed-height slot so the logs sit at the SAME height whether it holds the chat pill
                   [lit] or the caption [unlit], both centered in it. */}
               <View style={styles.beaconActionSlot}>
-                {isLit && myActiveBeacon ? (
+                {isLit && myActiveBeacon && !onWelcomeBeacon ? (
                   // Chat pill + Share, side by side in the same 46pt row (the slot height, and so
                   // the structure above it, does not change).
                   <View style={styles.beaconActionRow}>
@@ -1617,7 +2232,7 @@ export default function HomeScreen() {
                   </TouchableOpacity>
                   </View>
                 ) : null}
-                {(isLit && myActiveBeacon) || practiceLit ? null : (
+                {(isLit && myActiveBeacon && !onWelcomeBeacon) || practiceLit ? null : (
                   <Text style={[styles.logHint, { color: skin.tap.tint }]}>{unlitCaption}</Text>
                 )}
               </View>
@@ -1634,6 +2249,30 @@ export default function HomeScreen() {
               <View style={[styles.optionsCtaIconWrap, { backgroundColor: colors.primary }]}>
                 <Ionicons name="calendar" size={20} color="#fff" />
               </View>
+              {forgive && forgive.armed && isLit ? (
+                <>
+                  <View style={styles.optionsCtaTextWrap}>
+                    <Text style={[styles.optionsCtaTitle, { color: colors.text }]}>
+                      {notifyHeld
+                        ? 'No notification this time'
+                        : `Notifying friends in ${forgiveLeft >= 60 ? `${Math.floor(forgiveLeft / 60)}:${String(forgiveLeft % 60).padStart(2, '0')}` : `${forgiveLeft}s`}`}
+                    </Text>
+                    <Text style={[styles.optionsCtaSubtitle, { color: colors.subtle }]} numberOfLines={1}>
+                      {notifyHeld ? `These friends already had ${NOTIFY_LIMIT} from you today` : 'Undo now and nobody is told'}
+                    </Text>
+                  </View>
+                  <Pressable
+                    onPress={undoLight}
+                    hitSlop={10}
+                    style={({ pressed }) => [styles.undoBtn, { borderColor: colors.primary }, pressed && { opacity: 0.7 }]}
+                    accessibilityRole="button"
+                    accessibilityLabel="Undo: put out the beacon before anyone is notified"
+                  >
+                    <Text style={[styles.undoBtnTxt, { color: colors.primary }]}>Undo</Text>
+                  </Pressable>
+                </>
+              ) : (
+              <>
               <View style={styles.optionsCtaTextWrap}>
                 <Text style={[styles.optionsCtaTitle, { color: colors.text }]}>Beacon options</Text>
                 {/* ONLY test selected: that group's members get nothing (audience = union of selected
@@ -1647,6 +2286,8 @@ export default function HomeScreen() {
                 )}
               </View>
               <Ionicons name="chevron-forward" size={22} color={colors.primary} />
+              </>
+              )}
             </Pressable>
           </View>
 
@@ -1668,6 +2309,13 @@ export default function HomeScreen() {
           ) : skin.fire === 'flame' ? (
             <BeaconFire skin={skin} active={fireLit} anchorX={beaconAnchor.x} anchorY={anchorY} measured={beaconAnchor.measured} focused={isFocused} />
           ) : null}
+          {/* The Beacons: the pyre's top front log again, OVER the flame, so the fire burns inside
+              the crib instead of sitting on it (see structures/BeaconPyre). */}
+          {skin.structure === 'mountains' && beaconAnchor.measured && (
+            <View pointerEvents="none" style={{ position: 'absolute', left: beaconAnchor.x - 90, top: beaconAnchor.top }}>
+              <BeaconPyreFront size={180} lit={fireLit} focused={isFocused} />
+            </View>
+          )}
         </View>
 
         {/* Options sheet, an in-tree overlay (not a RN <Modal>) so the coach-mark tour can point
@@ -1675,10 +2323,10 @@ export default function HomeScreen() {
             BottomBar below) so it doesn't paint over the sheet. */}
         {optionsRendered && (
           <View style={[StyleSheet.absoluteFill, { justifyContent: 'flex-end' }]}>
-            {/* Tap outside the sheet to dismiss it (sits behind the dim + the card). */}
+            {/* Tap outside the sheet to close it, saving (sits behind the dim + the card). */}
             <Pressable
               style={StyleSheet.absoluteFill}
-              onPress={() => { tap(); setOptionsOpen(false); }}
+              onPress={closeOptionsSaving}
               accessibilityRole="button"
               accessibilityLabel="Close beacon options"
             />
@@ -1699,8 +2347,8 @@ export default function HomeScreen() {
                 ]}
               >
                 <View style={styles.modalHeader}>
-                  <Text style={[styles.modalTitle, { color: colors.text }]}>Schedule / Edit Beacon</Text>
-                  <Pressable onPress={() => { tap(); setOptionsOpen(false); }} hitSlop={8} style={styles.closeBtn}>
+                  <Text style={[styles.modalTitle, { color: colors.text }]}>Beacon options</Text>
+                  <Pressable onPress={closeOptionsSaving} hitSlop={8} style={styles.closeBtn}>
                     <Ionicons name="close" size={24} color={colors.text} />
                   </Pressable>
                 </View>
@@ -1756,10 +2404,10 @@ export default function HomeScreen() {
                     <View style={styles.pollHeadRow}>
                       <Ionicons name="sparkles" size={18} color={colors.primary} />
                       <View style={{ flex: 1 }}>
-                        <Text style={[styles.pollTitle, { color: colors.text }]}>Let friends vote on the time</Text>
+                        <Text style={[styles.pollTitle, { color: colors.text }]}>Ask for availability</Text>
                         <Text style={[styles.pollSub, { color: colors.subtle }]}>
                           {pollOn
-                            ? 'Add each day and time you want to offer. Friends vote in the chat and you lock one in.'
+                            ? 'Add each day and time you want to offer. Friends mark the times that work and you lock one in.'
                             : "Not sure when? Offer a few options."}
                         </Text>
                       </View>
@@ -1769,7 +2417,7 @@ export default function HomeScreen() {
                         trackColor={{ false: colors.border, true: colors.primary }}
                         thumbColor="#fff"
                         {...WEB_WHITE_KNOB}
-                        accessibilityLabel="Let friends vote on the time"
+                        accessibilityLabel="Ask for availability"
                       />
                     </View>
                     {pollOn ? (
@@ -1817,15 +2465,15 @@ export default function HomeScreen() {
                         ) : null}
                         <Text style={[styles.pollHint, { color: colors.subtle }]}>
                           {pollOptions.length < 2
-                            ? `Add at least ${2 - pollOptions.length} more. Friends vote once your beacon is lit.`
-                            : 'Friends vote once your beacon is lit.'}
+                            ? `Add at least ${2 - pollOptions.length} more. Friends mark the times that work once your beacon is lit.`
+                            : 'Friends mark the times that work once your beacon is lit.'}
                         </Text>
                       </>
                     ) : myTimePoll?.status === 'decided' ? (
                       <Text style={[styles.pollHint, { color: colors.subtle }]}>
                         {(() => {
                           const o = myTimePoll.options.find((x) => x.id === myTimePoll.decidedId);
-                          return o ? `Last vote locked in ${optionLabel(o)}.` : '';
+                          return o ? `Last time locked in: ${optionLabel(o)}.` : '';
                         })()}
                       </Text>
                     ) : null}
@@ -1844,7 +2492,7 @@ export default function HomeScreen() {
                     <View style={styles.daysWrap}>
                       {groups.map((g) => {
                         const selected = selectedGroupIds.includes(g.id);
-                        return (
+                        const chip = (
                           <Pressable
                             key={g.id}
                             onPress={() => {
@@ -1857,6 +2505,14 @@ export default function HomeScreen() {
                           >
                             <Text style={[styles.dayChipText, { color: colors.text }, selected && styles.dayChipTextActive]}>{g.name}</Text>
                           </Pressable>
+                        );
+                        // The tour's last step points at "test" (light to it and nobody is notified).
+                        if (!onFinale || !user?.uid || g.id !== `${user.uid}__tutorial_test`) return chip;
+                        return (
+                          <View key={g.id} ref={testChipRef} collapsable={false}>
+                            {chip}
+                            <PulseRing color="#F59E0B" inset={-5} />
+                          </View>
                         );
                       })}
                       {/* Friends picked one by one: a selected chip each (tap removes), then the "+"
@@ -1935,6 +2591,20 @@ export default function HomeScreen() {
                     >
                       <Text style={styles.btnPrimaryText}>Save</Text>
                     </TouchableOpacity>
+                    {/* Unlit only: Save keeps the plan and tells nobody, so the way to tell people
+                        sits right beside it. A lit beacon has nothing to light. */}
+                    {isLit ? null : (
+                      <TouchableOpacity
+                        style={[styles.btn, styles.btnLight, { borderColor: colors.primary }, !!timeRangeError && { opacity: 0.5 }]}
+                        onPress={handleSheetLight}
+                        disabled={!!timeRangeError}
+                        accessibilityRole="button"
+                        accessibilityLabel="Save and light your beacon now"
+                      >
+                        <Ionicons name="flame" size={16} color={colors.primary} />
+                        <Text style={[styles.btnLightText, { color: colors.primary }]}>Light it now</Text>
+                      </TouchableOpacity>
+                    )}
                   </View>
                   </View>
                 </ScrollView>
@@ -2013,6 +2683,19 @@ export default function HomeScreen() {
           </KeyboardAvoidingView>
         </Modal>
 
+        <SetupComplete burstKey={setupDone.key} label={setupDone.label} />
+
+        <LightConfirm
+          ask={lightAsk}
+          reduceMotion={reduceMotion}
+          onCancel={() => setLightAsk(null)}
+          onConfirm={() => {
+            const run = lightAsk?.run;
+            setLightAsk(null);
+            run?.();
+          }}
+        />
+
         <FriendPickerSheet
           visible={friendPickerOpen}
           onClose={() => setFriendPickerOpen(false)}
@@ -2023,15 +2706,20 @@ export default function HomeScreen() {
         />
       </SafeAreaView>
 
-      {!optionsRendered && <BottomBar />}
+      {/* Also gone while the beacon chat is up: its backdrop is see-through and its card stops 8px
+          above the home indicator, which is exactly where the bar's active-tab underline sits, so
+          the underline showed through under the card. */}
+      {!optionsRendered && !selectedBeacon && <BottomBar />}
 
       {/* First-time beacon notification onboarding */}
       <BeaconShareSheet
         visible={shareOpen && !!myActiveBeacon && isLit === true}
-        onClose={() => {
+        onClose={(shared) => {
           setShareOpen(false);
-          // The ask that was held back while the sheet was up (see the light path).
-          maybePromptForBeaconNotifications();
+          // The notifications ask that was held back while the sheet was up: when a share went
+          // out (someone may now answer), or when friends on BeKin can answer anyway. With nobody
+          // to answer and nothing shared, closing the sheet stays quiet.
+          if (shared || hasFriend) maybePromptForBeaconNotifications();
         }}
         beacon={
           myActiveBeacon
@@ -2039,12 +2727,13 @@ export default function HomeScreen() {
                 id: myActiveBeacon.id,
                 ownerName: profile?.displayName || profile?.username || '',
                 startAt: myActiveBeacon.startAt,
+                pollOptions: myTimePoll?.status === 'open' ? myTimePoll.options : null,
                 timeHHmm: myActiveBeacon.timeHHmm ?? null,
                 message: myActiveBeacon.message,
               }
             : null
         }
-        noFriendsYet={onboarding.loaded && !hasFriend}
+        noFriendsYet={onboarding.loaded && !onboarding.hasAnyFriend}
       />
       <StokeModal
         visible={stokeOpen}
@@ -2063,7 +2752,9 @@ export default function HomeScreen() {
             <Text style={[styles.helpTitle, { color: colors.text }]}>Get pinged about your beacon</Text>
 
             <Text style={[styles.helpBody, { color: colors.text }]}>
-              Now that you&apos;ve lit a beacon, we can let you know when friends RSVP or comment so you don&apos;t have to keep checking the chat.
+              {isLit === true
+                ? "Now that you've lit a beacon, we can let you know when friends RSVP or comment so you don't have to keep checking the chat."
+                : "Once your beacon is lit, we can let you know when friends RSVP or comment so you don't have to keep checking the chat."}
             </Text>
 
             <Text style={[styles.helpBody, { color: colors.subtle }]}>
@@ -2144,6 +2835,13 @@ const styles = StyleSheet.create({
   // Clears the floating email-verify banner (VerifyEmailGate) above the resume banner so they
   // don't overlap for pending email/password signups. Sized to clear its one/two-line height.
   resumeBannerVerifyOffset: { paddingTop: 56 },
+  // Above the tile list (zIndex 5) so it stays tappable; small, in the corner, dark glass like the
+  // chat pill so it reads over every scene.
+  bellBtn: {
+    position: 'absolute', top: 4, right: 8, zIndex: 6, width: 36, height: 36, borderRadius: 18,
+    alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(15,18,28,0.55)',
+  },
+  bellDot: { position: 'absolute', top: 7, right: 8, width: 9, height: 9, borderRadius: 5, backgroundColor: '#F97316' },
 
   controls: {
     // Transparent (not colors.bg) so the smoke layer behind shows through the controls region and
@@ -2166,6 +2864,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  // The "Find the tutorial here" hint: a box the size of the help icon (for the ring) and a label
+  // to its left.
+  helpHintBox: { width: 28, height: 28 },
+  helpHintLabel: { position: 'absolute', bottom: 8, right: 6, height: 28, borderRadius: 14, paddingHorizontal: 11, justifyContent: 'center' },
+  helpHintTxt: { color: '#fff', fontSize: 13, fontWeight: '800' },
   // Same column as helpBtn, one button-height (28) + 10 gap higher.
   wackyBtn: {
     position: 'absolute',
@@ -2393,6 +3096,8 @@ const styles = StyleSheet.create({
   btnPrimaryText: { color: '#fff', fontWeight: '700' },
   btnGhost: { backgroundColor: '#fff' },
   btnGhostText: { color: '#0B1426', fontWeight: '600' },
+  btnLight: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: 'transparent' },
+  btnLightText: { fontWeight: '700' },
 
   // Details modal
   modalBackdropCenter: {
@@ -2439,4 +3144,6 @@ const styles = StyleSheet.create({
   optionsCtaTextWrap: { flex: 1, alignItems: 'center' },
   optionsCtaTitle: { fontSize: 19, fontWeight: '800', color: '#0B1426', textAlign: 'center' },
   optionsCtaSubtitle: { marginTop: 2, color: '#48608C', textAlign: 'center' },
+  undoBtn: { borderWidth: 1.5, borderRadius: 18, paddingHorizontal: 16, paddingVertical: 8 },
+  undoBtnTxt: { fontWeight: '700', fontSize: 15 },
 });

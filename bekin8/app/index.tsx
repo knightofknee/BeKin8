@@ -32,7 +32,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { signInWithGoogle } from "../lib/googleAuth";
 import { signInWithApple } from "../lib/appleAuth";
 import GoogleLogo from "../components/GoogleLogo";
-import PasswordInput from "../components/PasswordInput";
+import PasswordInput, { type PasswordInputHandle } from "../components/PasswordInput";
 import { useTheme } from "../providers/ThemeProvider";
 import { track } from "../lib/analytics";
 
@@ -56,6 +56,7 @@ export default function Index() {
 
   const shift = useRef(new Animated.Value(0)).current;
   const cardRef = useRef<View>(null);
+  const passwordRef = useRef<PasswordInputHandle>(null);
   const kbHeightRef = useRef(0);
   const keyboardVisibleRef = useRef(false);      // <-- lock while keyboard is up
 
@@ -145,9 +146,24 @@ export default function Index() {
     return () => subs.forEach((s) => s.remove());
   }, [recomputeShift, shift]);
 
-  // ONE form for both: a new email creates the account, a known email signs in. Creating is tried
-  // first because Firebase answers "already in use" plainly there, while a failed sign-in won't say
-  // whether the account exists.
+  // ONE form for both: a known email signs in, a new one creates the account. Sign-in is tried
+  // first. A failed sign-in won't say whether the account exists, so before creating one the address
+  // is shown back for a yes: a typo used to create a second, empty account on the spot, with no way
+  // to correct the address afterwards. If that email does have an account (so it was the password
+  // that was wrong), the create attempt is what says so plainly.
+  const confirmCreate = (mail: string) =>
+    new Promise<boolean>((resolve) => {
+      Alert.alert(
+        "Create a new account?",
+        `No account matches ${mail} with that password. Check the address, or create a new account with it.`,
+        [
+          { text: "Go back", style: "cancel", onPress: () => resolve(false) },
+          { text: "Create account", onPress: () => resolve(true) },
+        ],
+        { cancelable: true, onDismiss: () => resolve(false) }
+      );
+    });
+
   const handleContinue = async () => {
     setError(null);
     const mail = email.trim();
@@ -162,7 +178,23 @@ export default function Index() {
     try {
       Keyboard.dismiss();
       setSubmitting(true);
+      let signedIn = false;
       try {
+        await signInWithEmailAndPassword(auth, mail, password);
+        track("login", { method: "password" });
+        signedIn = true;
+      } catch (e: any) {
+        const code = String(e?.code || "");
+        const noMatch =
+          code.includes("auth/invalid-credential") ||
+          code.includes("auth/user-not-found") ||
+          code.includes("auth/wrong-password");
+        if (!noMatch) throw e;
+      }
+      if (!signedIn) {
+        setSubmitting(false);
+        if (!(await confirmCreate(mail))) return;
+        setSubmitting(true);
         const cred = await createUserWithEmailAndPassword(auth, mail, password);
         // Fire-and-forget: the in-app banner offers a resend if this fails.
         sendInitialVerification(cred.user).catch(() => {});
@@ -174,18 +206,14 @@ export default function Index() {
           bonusPosts: 3,
           createdAt: serverTimestamp(),
           ...(await signupMeta("password")),
-        });
+        }, { merge: true }); // merge: keep the daily stamp / invite attribution if they landed first
         track("sign_up", { method: "password" });
-      } catch (e: any) {
-        if (e?.code !== "auth/email-already-in-use") throw e;
-        await signInWithEmailAndPassword(auth, mail, password);
-        track("login", { method: "password" });
       }
       await syncPushTokenIfGranted();
     } catch (e: any) {
       const code = String(e?.code || "");
       let msg = "That didn't work. Please try again.";
-      if (code.includes("auth/invalid-credential") || code.includes("auth/wrong-password"))
+      if (code.includes("auth/email-already-in-use") || code.includes("auth/invalid-credential") || code.includes("auth/wrong-password"))
         msg = "There's already an account with this email, and that password doesn't match it. If you signed up with Google or Apple, use that button.";
       if (code.includes("auth/invalid-email")) msg = "That email address looks invalid.";
       if (code.includes("auth/weak-password")) msg = "Password must be at least 6 characters.";
@@ -226,16 +254,11 @@ export default function Index() {
     try {
       Keyboard.dismiss();
       setAppleLoading(true);
-      const { isRelayEmail } = await signInWithApple();
-      if (isRelayEmail) {
-        Alert.alert(
-          "Hidden Email Detected",
-          "You signed in with Apple's \"Hide My Email.\" If you also have an email/password account, you can link them in Settings → Advanced.",
-          [{ text: "Got it", onPress: () => router.replace("/home") }]
-        );
-      } else {
-        router.replace("/home");
-      }
+      // No "Hidden Email Detected" alert here anymore: it greeted brand-new Hide My Email users
+      // (most of whom have no other account) with account-linking advice before they saw the app.
+      // Linking lives in Advanced Settings, and a real collision has its own message below.
+      await signInWithApple();
+      router.replace("/home");
     } catch (e: any) {
       if (e?.code === "ERR_REQUEST_CANCELED") return;
       if (isCrossProviderCollision(e?.code)) {
@@ -263,6 +286,8 @@ export default function Index() {
                   resizeMode="contain"
                 />
                 <Text style={[styles.title, { color: colors.text }]}>Free to hang?{"\n"}Light your beacon.</Text>
+                {/* Says outright that this one page is for both: nobody has to hunt for "sign up". */}
+                <Text style={[styles.subtitle, { color: colors.subtle }]}>Sign up or log in</Text>
               </View>
 
               {/* card */}
@@ -324,6 +349,10 @@ export default function Index() {
                   <View style={[styles.dividerLine, { backgroundColor: colors.border }]} />
                 </View>
 
+                <Text style={[styles.newHint, { color: colors.text }]}>
+                  New here? Enter your email and pick a password: that creates your account. Been here before? Same form.
+                </Text>
+
                 {error ? <Text style={[styles.error, { color: colors.error }]}>{error}</Text> : null}
 
                 <View style={styles.inputGroup}>
@@ -350,8 +379,8 @@ export default function Index() {
                     onFocus={() => { setEmailFocused(true); /* no recompute on focus */ }}
                     onBlur={() => setEmailFocused(false)}
                     returnKeyType="next"
-                    blurOnSubmit
-                    onSubmitEditing={() => Keyboard.dismiss()}
+                    blurOnSubmit={false}
+                    onSubmitEditing={() => passwordRef.current?.focus()}
                   />
                 </View>
 
@@ -368,6 +397,7 @@ export default function Index() {
                     ]}
                   >
                     <PasswordInput
+                      ref={passwordRef}
                       style={{ color: colors.text }}
                       placeholder="••••••••"
                       placeholderTextColor={colors.subtle}
@@ -393,12 +423,12 @@ export default function Index() {
                     anyLoading && { opacity: 0.7 },
                   ]}
                   accessibilityRole="button"
-                  accessibilityLabel="Continue with email"
+                  accessibilityLabel="Sign up or log in with email"
                 >
                   {submitting ? (
                     <ActivityIndicator color="#fff" />
                   ) : (
-                    <Text style={styles.primaryBtnText}>Continue</Text>
+                    <Text style={styles.primaryBtnText}>Sign up or log in</Text>
                   )}
                 </Pressable>
 
@@ -407,10 +437,6 @@ export default function Index() {
                     Forgot password?
                   </Link>
                 </View>
-                <Text style={[styles.newHint, { color: colors.subtle }]}>
-                  New here? Just enter an email and pick a password.
-                </Text>
-
                 {/* Terms / Privacy notice */}
                 <View style={styles.termsRow}>
                   <Text style={[styles.termsText, { color: colors.subtle }]}>By continuing you agree to our </Text>
@@ -486,7 +512,7 @@ const styles = StyleSheet.create({
   header: { alignItems: "center", marginBottom: 18 },
   logo: { width: 84, height: 84, marginBottom: 12 },
   title: { fontSize: 28, lineHeight: 34, fontWeight: "800", textAlign: "center" },
-  subtitle: { marginTop: 8, fontSize: 16, textAlign: "center" },
+  subtitle: { marginTop: 8, fontSize: 16, fontWeight: "700", textAlign: "center" },
 
   card: {
     borderRadius: 16,
@@ -602,7 +628,7 @@ const styles = StyleSheet.create({
     bottom: -40,
     left: -30,
   },
-  newHint: { textAlign: "center", fontSize: 13, marginTop: 10 },
+  newHint: { textAlign: "center", fontSize: 14, lineHeight: 20, marginBottom: 14 },
   blocker: {
     position: "absolute",
     top: 0,

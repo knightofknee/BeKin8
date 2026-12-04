@@ -6,7 +6,7 @@ import React from 'react';
 import { Rect as SkRect, Shader } from '@shopify/react-native-skia';
 import { useDerivedValue, type SharedValue } from 'react-native-reanimated';
 import type { BeaconSkin } from '../../lib/beaconSkins';
-import { fireEffect, rgb } from '../BeaconFireSkia';
+import { fireEffect, lookUniforms, rgb } from '../BeaconFireSkia';
 
 type Props = {
   env: SharedValue<number>;
@@ -29,18 +29,19 @@ export default function MiniFlame({ env, clock, skin, x, y, height, width = 0.27
   const c1 = rgb(skin.mid[0]);
   const c2 = rgb(skin.outer[1]);
   const gl = rgb(skin.glow.center);
+  const lk = lookUniforms({ ...skin.flameShape, width, bloom: 0 });
   const uniforms = useDerivedValue(
     () => ({
       u_time: clock.value + offset,
       u_progress: env.value < 0 ? 0 : env.value,
+      u_spread: env.value < 0 ? 0 : env.value > 1 ? 1 : env.value,
+      u_catch: -0.4,
       u_ignite: 0,
       u_shock: 0,
       u_intensity: 1.0,
       u_origin: [x, y],
       u_scale: height,
-      u_width: width,
-      u_turb: skin.flameShape.turb,
-      u_speed: skin.flameShape.speed,
+      ...lk,
       u_col0: [c0[0], c0[1], c0[2]],
       u_col1: [c1[0], c1[1], c1[2]],
       u_col2: [c2[0], c2[1], c2[2]],

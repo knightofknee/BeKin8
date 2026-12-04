@@ -34,6 +34,30 @@ export function Peppers({ n, size = 16 }: { n: number; size?: number }) {
   );
 }
 
+// The "Post as a complaint" switch row of the composer (app/create-post.tsx; the tour's working
+// demo draws the same row).
+export function ComplaintSwitchRow({ on, onChange, innerRef }: { on: boolean; onChange: (v: boolean) => void; innerRef?: React.Ref<View> }) {
+  const { colors } = useTheme();
+  return (
+    <View ref={innerRef} collapsable={false} style={[st.complaintRow, { borderColor: on ? '#E0452B' : colors.border, backgroundColor: colors.inputBg }]}>
+      <Text style={st.complaintEmoji}>🌶️</Text>
+      <View style={{ flex: 1 }}>
+        <Text style={[st.complaintTitle, { color: colors.text }]}>Post as a complaint</Text>
+        <Text style={[st.complaintSub, { color: colors.subtle }]}>
+          Universal Complaint System. No limit unless it goes to friends&apos; feeds.
+        </Text>
+      </View>
+      <Switch
+        value={on}
+        onValueChange={(v) => { tap(); onChange(v); }}
+        trackColor={{ false: colors.border, true: '#E0452B' }}
+        thumbColor="#fff"
+        accessibilityLabel="Post as a complaint"
+      />
+    </View>
+  );
+}
+
 const VISIBILITY: { id: ComplaintVisibility; label: string; note: string }[] = [
   { id: 'profile', label: 'My profile only', note: 'Stays out of feeds. Friends find it under Complaints on your profile.' },
   { id: 'feed', label: "Friends' feeds", note: 'Friends see it in their feed. Uses one of your posts.' },
@@ -51,9 +75,11 @@ type PanelProps = {
   /** Their name on the complaint system, once known, and a way to swap it for another. */
   name: string | null;
   onShuffle?: () => void;
+  /** A shuffle is in flight: the button shows a spinner and ignores taps. */
+  shuffling?: boolean;
 };
 
-export function ComplaintPanel({ read, notSure, onNotSure, visibility, onVisibility, reading, name, onShuffle }: PanelProps) {
+export function ComplaintPanel({ read, notSure, onNotSure, visibility, onVisibility, reading, name, onShuffle, shuffling }: PanelProps) {
   const { colors } = useTheme();
   const done = [read.goals.who, read.goals.what, read.goals.better].filter(Boolean).length;
   const [hops, setHops] = useState(0);
@@ -143,13 +169,17 @@ export function ComplaintPanel({ read, notSure, onNotSure, visibility, onVisibil
         {name && onShuffle ? (
           <Pressable
             onPress={() => { selection(); onShuffle(); }}
+            disabled={shuffling}
             hitSlop={8}
             style={[st.shuffle, { borderColor: colors.border }]}
             accessibilityRole="button"
             accessibilityLabel="Shuffle your complaint name"
+            accessibilityState={{ busy: !!shuffling, disabled: !!shuffling }}
           >
-            <Ionicons name="shuffle" size={15} color={colors.primary} />
-            <Text style={[st.shuffleTxt, { color: colors.primary }]}>Shuffle</Text>
+            {/* While working, the label stays in place but invisible so the pill keeps its size. */}
+            <Ionicons name="shuffle" size={15} color={colors.primary} style={shuffling ? st.hidden : undefined} />
+            <Text style={[st.shuffleTxt, { color: colors.primary }, shuffling && st.hidden]}>Shuffle</Text>
+            {shuffling ? <ActivityIndicator size="small" color={colors.primary} style={StyleSheet.absoluteFill} /> : null}
           </Pressable>
         ) : null}
       </View>
@@ -328,6 +358,10 @@ export function ComplaintReview({ analysis, text, posting, onBack, onPostNormall
 }
 
 const st = StyleSheet.create({
+  complaintRow: { flexDirection: 'row', alignItems: 'center', gap: 10, borderWidth: 1, borderRadius: 14, paddingHorizontal: 12, paddingVertical: 10 },
+  complaintEmoji: { fontSize: 22 },
+  complaintTitle: { fontSize: 15, fontWeight: '800' },
+  complaintSub: { fontSize: 12, marginTop: 1 },
   panel: { borderWidth: 1, borderRadius: 14, padding: 12, gap: 2 },
   goals: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 10, rowGap: 6 },
   goal: { flexDirection: 'row', alignItems: 'center', gap: 4 },
@@ -345,6 +379,7 @@ const st = StyleSheet.create({
   nameRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 6 },
   shuffle: { flexDirection: 'row', alignItems: 'center', gap: 4, borderWidth: 1, borderRadius: 999, paddingHorizontal: 10, paddingVertical: 6 },
   shuffleTxt: { fontSize: 13, fontWeight: '700' },
+  hidden: { opacity: 0 },
   page: { flex: 1 },
   head: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 12, paddingBottom: 6 },
   title: { fontSize: 18, fontWeight: '800' },

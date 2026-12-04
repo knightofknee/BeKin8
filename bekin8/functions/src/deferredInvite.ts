@@ -5,7 +5,8 @@
 // "Connect with @X?" confirm before redeeming: an IP match is strong evidence, not proof (shared
 // WiFi). Android does not use this path (the Play Install Referrer is deterministic there).
 //
-//   recordInviteVisit  (HTTPS POST, called by the landing page; no auth)
+//   recordInviteVisit  (HTTPS POST, called by the landing page on every platform; no auth).
+//                      Also counts the visit into InviteStats/{code} (Admin-only, no rules block).
 //   claimInviteVisit   (callable, auth required; one-shot per visit doc)
 //
 // InviteVisits docs are keyed ipHash_code (each new tap refreshes the pair's timestamp), carry a
@@ -18,11 +19,13 @@ import { getApps, getApp, initializeApp } from 'firebase-admin/app';
 import { getFirestore, FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { onCall, onRequest, HttpsError } from 'firebase-functions/v2/https';
 import { logger } from 'firebase-functions';
+import { clientIp } from './clientIp.js';
 
 const app = getApps().length ? getApp() : initializeApp();
 const db = getFirestore(app);
 
 const CODE_RE = /^[A-Z0-9]{6}$/;
+const GUEST_RE = /^[a-z0-9]{12,32}$/;
 // 24h: long enough that "tapped the link, installed the next morning" still auto-connects, short
 // enough that a cafe/office network doesn't keep auto-friending strangers indefinitely.
 const VISIT_TTL_MS = 24 * 60 * 60 * 1000;
@@ -32,11 +35,7 @@ const cleanName = (v: unknown): string => (typeof v === 'string' ? v.trim() : ''
 // entry: the collection is Admin-only, the hash just keeps addresses out of plain sight.
 const ipHash = (ip: string) => createHash('sha256').update(`bekin-invite-visit|${ip}`).digest('hex');
 
-function callerIp(headers: Record<string, unknown>, fallback?: string): string {
-  const fwd = String(headers['x-forwarded-for'] ?? '');
-  const first = fwd.split(',')[0]?.trim();
-  return first || fallback || '';
-}
+const callerIp = clientIp;
 
 /** Landing-page beacon: remember that this IP saw this invite code just now. */
 export const recordInviteVisit = onRequest(
@@ -54,16 +53,54 @@ export const recordInviteVisit = onRequest(
       return;
     }
     const hash = ipHash(ip);
+    const body = (req.body ?? {}) as any;
     // A shared-beacon link also carries that beacon's token; keep it with the visit so the app
     // can land the newcomer on the beacon after install.
-    const b = String((req.body as any)?.b ?? '').trim();
-    await db.collection('InviteVisits').doc(`${hash}_${code}`).set({
+    const b = String(body.b ?? '').trim();
+    const ref = db.collection('InviteVisits').doc(`${hash}_${code}`);
+    const prev = ((await ref.get()).data() as any) ?? null;
+    const prevLive = !!prev && (prev.expiresAt?.toMillis?.() ?? 0) > Date.now();
+
+    // The web guest who said "I'm in" from this network, so that RSVP can follow them into the app
+    // (redeemInvite). One network can hold several people looking at the same link, and there is
+    // no telling them apart: the moment a SECOND guest id shows up for this pair, nobody's RSVP is
+    // carried, rather than risk handing one person's to another.
+    const guestId = GUEST_RE.test(String(body.guestId ?? '')) ? String(body.guestId) : '';
+    const prevGuest = prevLive && typeof prev.guestId === 'string' ? prev.guestId : '';
+    const ambiguous = (prevLive && prev.guestAmbiguous === true) || (!!guestId && !!prevGuest && guestId !== prevGuest);
+    const keepGuest = ambiguous ? '' : guestId || prevGuest;
+
+    await ref.set({
       code,
-      ...(/^[a-z0-9]{16}$/.test(b) ? { beaconToken: b } : {}),
+      ...(/^[a-z0-9]{16}$/.test(b) ? { beaconToken: b } : prevLive && prev.beaconToken ? { beaconToken: prev.beaconToken } : {}),
+      ...(keepGuest ? { guestId: keepGuest } : {}),
+      ...(ambiguous ? { guestAmbiguous: true } : {}),
       ipHash: hash,
       createdAt: FieldValue.serverTimestamp(),
       expiresAt: Timestamp.fromMillis(Date.now() + VISIT_TTL_MS),
     });
+
+    // Count the visit, so "how many people opened my links" has an answer (tools/funnelReport.js).
+    // Once per network per code per 30 minutes: the page reports again after an RSVP and on reloads.
+    const prevAt = prevLive ? prev.createdAt?.toMillis?.() ?? 0 : 0;
+    if (Date.now() - prevAt > 30 * 60 * 1000) {
+      const platform = ['ios', 'android'].includes(String(body.platform)) ? String(body.platform) : body.platform ? 'other' : 'ios';
+      const day = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+      await db
+        .collection('InviteStats')
+        .doc(code)
+        .set(
+          {
+            visits: FieldValue.increment(1),
+            [platform]: FieldValue.increment(1),
+            ...(b ? { beaconVisits: FieldValue.increment(1) } : {}),
+            days: { [day]: FieldValue.increment(1) },
+            lastVisitAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        )
+        .catch((err) => logger.warn('recordInviteVisit: stat write failed', { code, err }));
+    }
     res.status(204).end();
   }
 );
@@ -88,7 +125,7 @@ export const claimInviteVisit = onCall({ enforceAppCheck: true }, async (req) =>
     .map((d) => ({ ref: d.ref, data: d.data() as any }))
     .sort((a, b) => (b.data?.createdAt?.toMillis?.() ?? 0) - (a.data?.createdAt?.toMillis?.() ?? 0));
 
-  const invites: Array<{ code: string; inviterUsername: string; beaconToken?: string }> = [];
+  const invites: Array<{ code: string; inviterUsername: string; beaconToken?: string; guestId?: string }> = [];
   const seenCodes = new Set<string>();
   for (const { ref, data } of docs) {
     const expMs = data?.expiresAt?.toMillis?.() ?? 0;
@@ -111,7 +148,9 @@ export const claimInviteVisit = onCall({ enforceAppCheck: true }, async (req) =>
     // Visits are deliberately NOT deleted on claim: they serve every install from this network
     // until expiry, so a whole group tapping one link all auto-connect (redeem is idempotent).
     const beaconToken = typeof data?.beaconToken === 'string' ? data.beaconToken : undefined;
-    invites.push({ code, inviterUsername, ...(beaconToken ? { beaconToken } : {}) });
+    const guestId =
+      data?.guestAmbiguous !== true && typeof data?.guestId === 'string' && GUEST_RE.test(data.guestId) ? data.guestId : undefined;
+    invites.push({ code, inviterUsername, ...(beaconToken ? { beaconToken } : {}), ...(guestId ? { guestId } : {}) });
     if (invites.length >= 5) break; // sanity cap
   }
   if (invites.length) logger.info('claimInviteVisit: match', { uid, codes: invites.map((i) => i.code) });

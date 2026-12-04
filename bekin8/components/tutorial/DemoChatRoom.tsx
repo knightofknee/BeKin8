@@ -22,10 +22,11 @@ import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../providers/ThemeProvider';
 import { tap, press, success } from '../../utils/haptics';
 
-type DemoMsg = {
+export type DemoMsg = {
   id: string;
   kind: 'user' | 'system';
-  author: 'Alex' | 'Sam' | 'You';
+  /** 'You' = the person trying the demo; anything else is a sample friend. */
+  author: string;
   text: string;
   time: string;
   /** System RSVP line: rallying (lit their own beacon to bring friends) vs plain going. */
@@ -43,23 +44,42 @@ const SEED: DemoMsg[] = [
   { id: 's4', kind: 'user', author: 'Alex', text: 'Legend. We are by the big oak near the north entrance', time: '10:09' },
 ];
 
-export default function DemoChatRoom({ visible, onClose }: { visible: boolean; onClose: () => void }) {
+/**
+ * THE CHAT ITSELF: header (who, when, going count, RSVP / Rally), thread, composer. All local.
+ * DemoChatRoom below shows it in a Modal; the tour (components/tutorial/TourDemos) puts it straight
+ * into the step, where it fills whatever box it is given.
+ */
+export function DemoChatBody({
+  owner = 'Alex',
+  seed = SEED,
+  baseGoing = 2,
+  onClose,
+  banner = true,
+  mine: ownBeacon = false,
+  replies,
+}: {
+  owner?: string;
+  seed?: DemoMsg[];
+  /** How many of the sample friends are going before the user answers. */
+  baseGoing?: number;
+  /** Given = a close X in the header (the Modal). */
+  onClose?: () => void;
+  /** The "Demo chat, nothing is sent" strip under the header. */
+  banner?: boolean;
+  /** The user's OWN beacon: no RSVP / Rally chips (you don't RSVP to your own). */
+  mine?: boolean;
+  /** Sample friends answer what the user sends, one line per message sent, in this order. */
+  replies?: { author: string; text: string }[];
+}) {
   const { colors: tc } = useTheme();
-  const insets = useSafeAreaInsets();
-  const [messages, setMessages] = useState<DemoMsg[]>(SEED);
+  const [messages, setMessages] = useState<DemoMsg[]>(seed);
   const [text, setText] = useState('');
   const [mine, setMine] = useState<'none' | 'going' | 'rallying'>('none');
   const scrollRef = useRef<ScrollView>(null);
   const idRef = useRef(0);
-
-  // Fresh demo each open.
-  useEffect(() => {
-    if (visible) {
-      setMessages(SEED);
-      setText('');
-      setMine('none');
-    }
-  }, [visible]);
+  const sentRef = useRef(0);
+  const replyTimers = useRef<ReturnType<typeof setTimeout>[]>([]);
+  useEffect(() => () => replyTimers.current.forEach(clearTimeout), []);
 
   const scrollDown = () => requestAnimationFrame(() => scrollRef.current?.scrollToEnd({ animated: true }));
 
@@ -71,6 +91,18 @@ export default function DemoChatRoom({ visible, onClose }: { visible: boolean; o
     setMessages((prev) => [...prev, { id: `u${idRef.current}`, kind: 'user', author: 'You', text: body, time: nowTime() }]);
     setText('');
     scrollDown();
+    const reply = replies?.[sentRef.current];
+    sentRef.current += 1;
+    if (reply) {
+      replyTimers.current.push(
+        setTimeout(() => {
+          tap();
+          idRef.current += 1;
+          setMessages((prev) => [...prev, { id: `r${idRef.current}`, kind: 'user', author: reply.author, text: reply.text, time: nowTime() }]);
+          scrollDown();
+        }, 1300)
+      );
+    }
   };
 
   // Same three states as the real chips (components/RsvpRallyActions), all local.
@@ -90,25 +122,19 @@ export default function DemoChatRoom({ visible, onClose }: { visible: boolean; o
     scrollDown();
   };
 
-  const going = 2 + (mine !== 'none' ? 1 : 0); // Alex + Sam, plus you
+  const going = baseGoing + (mine !== 'none' ? 1 : 0); // the sample friends, plus you
 
   return (
-    <Modal visible={visible} animationType="fade" transparent onRequestClose={onClose}>
-      <KeyboardAvoidingView
-        style={[styles.backdrop, { backgroundColor: tc.backdrop, paddingTop: insets.top + 8 }]}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-      >
-        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
-        <View style={[styles.card, { backgroundColor: tc.card, borderColor: tc.border, marginBottom: insets.bottom + 8 }]}>
+    <>
           {/* header, real-ChatRoom layout */}
           <View style={[styles.header, { borderBottomColor: tc.border, backgroundColor: tc.headerBg }]}>
-            <Text style={[styles.headerTitle, { color: tc.text }]}>Beacon from Alex</Text>
+            <Text style={[styles.headerTitle, { color: tc.text }]}>Beacon from {owner}</Text>
             <Text style={[styles.headerDate, { color: tc.subtle }]}>Today · 10:00</Text>
             <View style={[styles.goingChip, { backgroundColor: tc.inputBg, borderColor: tc.border }]}>
               <Text style={[styles.goingText, { color: tc.text }]}>{going} going</Text>
             </View>
             <View style={styles.imInWrap} pointerEvents="box-none">
-              {mine === 'rallying' ? (
+              {ownBeacon ? null : mine === 'rallying' ? (
                 <Pressable onPress={() => answer('none')} hitSlop={6} style={[styles.imInChip, styles.rallyingChip]}>
                   <Text style={[styles.imInText, styles.rallyingText]}>🔥 Rallying</Text>
                 </Pressable>
@@ -118,6 +144,8 @@ export default function DemoChatRoom({ visible, onClose }: { visible: boolean; o
                     onPress={() => answer(mine === 'going' ? 'none' : 'going')}
                     hitSlop={6}
                     style={[styles.imInChip, mine === 'going' ? styles.imInChipDone : { backgroundColor: tc.primary }]}
+                    accessibilityRole="button"
+                    accessibilityLabel={mine === 'going' ? 'Going. Tap to undo' : 'RSVP'}
                   >
                     <Text style={[styles.imInText, mine === 'going' && styles.imInTextDone]}>{mine === 'going' ? '✓ Going' : 'RSVP'}</Text>
                   </Pressable>
@@ -127,17 +155,21 @@ export default function DemoChatRoom({ visible, onClose }: { visible: boolean; o
                 </>
               )}
             </View>
-            <Pressable onPress={onClose} hitSlop={10} style={styles.closeBtn} accessibilityRole="button" accessibilityLabel="Close demo chat">
-              <Ionicons name="close" size={22} color={tc.subtle} />
-            </Pressable>
+            {onClose ? (
+              <Pressable onPress={onClose} hitSlop={10} style={styles.closeBtn} accessibilityRole="button" accessibilityLabel="Close demo chat">
+                <Ionicons name="close" size={22} color={tc.subtle} />
+              </Pressable>
+            ) : null}
           </View>
 
           {/* demo banner: honest about what this is */}
-          <View style={[styles.demoBanner, { backgroundColor: tc.inputBg, borderBottomColor: tc.border }]}>
-            <Text style={[styles.demoBannerText, { color: tc.subtle }]}>
-              Demo chat. Try it out, nothing is sent and no one is notified.
-            </Text>
-          </View>
+          {banner ? (
+            <View style={[styles.demoBanner, { backgroundColor: tc.inputBg, borderBottomColor: tc.border }]}>
+              <Text style={[styles.demoBannerText, { color: tc.subtle }]}>
+                Demo chat. Try it out, nothing is sent and no one is notified.
+              </Text>
+            </View>
+          ) : null}
 
           <ScrollView
             ref={scrollRef}
@@ -209,6 +241,28 @@ export default function DemoChatRoom({ visible, onClose }: { visible: boolean; o
               <Ionicons name="arrow-up" size={20} color="#fff" />
             </Pressable>
           </View>
+    </>
+  );
+}
+
+export default function DemoChatRoom({ visible, onClose }: { visible: boolean; onClose: () => void }) {
+  const { colors: tc } = useTheme();
+  const insets = useSafeAreaInsets();
+  // Fresh demo each open: the body is remounted, so its messages, draft and answer start over.
+  const [run, setRun] = useState(0);
+  useEffect(() => {
+    if (visible) setRun((r) => r + 1);
+  }, [visible]);
+
+  return (
+    <Modal visible={visible} animationType="fade" transparent onRequestClose={onClose}>
+      <KeyboardAvoidingView
+        style={[styles.backdrop, { backgroundColor: tc.backdrop, paddingTop: insets.top + 8 }]}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      >
+        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
+        <View style={[styles.card, { backgroundColor: tc.card, borderColor: tc.border, marginBottom: insets.bottom + 8 }]}>
+          <DemoChatBody key={run} onClose={onClose} />
         </View>
       </KeyboardAvoidingView>
     </Modal>

@@ -7,7 +7,7 @@
 import React from 'react';
 import DriftwoodPyre from './structures/DriftwoodPyre';
 import PaintedSprite from './structures/PaintedSprite';
-import { campfireArt, castleWallArt, smokeArt } from './scenes/paintedArt';
+import { campfireArt, castleWallArt, libraryArt, smokeArt } from './scenes/paintedArt';
 import GlassWatchfire from './structures/GlassWatchfire';
 import BonfirePyre from './structures/BonfirePyre';
 import BeaconPyre from './structures/BeaconPyre';
@@ -32,6 +32,8 @@ function BeaconStructure({ skin, size = 180, lit = false, focused = true }: Prop
       return <GlassWatchfire size={size} lit={lit} focused={focused} />;
     case 'castlewall':
       return <PaintedSprite art={castleWallArt} size={size} lit={lit} focused={focused} />;
+    case 'library':
+      return <PaintedSprite art={libraryArt} size={size} lit={lit} focused={focused} />;
     case 'bonfire':
       return <BonfirePyre size={size} lit={lit} focused={focused} />;
     case 'mountains':

@@ -4,6 +4,7 @@
 // with a version segment so bumping VERSION re-triggers a tutorial for everyone.
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { auth } from "../firebase.config";
+import { DEV_TREAT_AS_NEW } from "./devFresh";
 
 const VERSION = "v1";
 
@@ -19,7 +20,9 @@ export type TutorialFeature =
   | "beacon_intro"
   | "skip_hint"
   | "first_tour_done"
-  | "beacon_audience_seen";
+  | "beacon_audience_seen"
+  // The Feed's small intro card (posts, complaints) has shown once.
+  | "feed_intro";
 
 const uidOrAnon = () => auth.currentUser?.uid ?? "anon";
 const keyFor = (feature: TutorialFeature, uid: string) =>
@@ -39,6 +42,8 @@ export async function getSeen(
   uid: string = uidOrAnon()
 ): Promise<boolean> {
   if (sessionSeen.has(sessionKey(feature, uid))) return true;
+  // Dev switch (lib/devFresh): only what happened since this reload counts.
+  if (DEV_TREAT_AS_NEW) return false;
   try {
     const v = await AsyncStorage.getItem(keyFor(feature, uid));
     return v === "1";

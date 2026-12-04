@@ -139,6 +139,26 @@ async function backfill(users) {
     const p = (await db.collection('Profiles').doc(uid).get()).data() || {};
     console.log(`  ${String(n).padStart(3)}  ${p.displayName || p.username || uid}`);
   }
+  // Link opens: how many times an invite page was actually opened in the window (counted by
+  // recordInviteVisit since 2026-11-27, once per network per link per half hour). Opens with no
+  // signups after them point at the page or the store; no opens at all means links aren't going out.
+  const stats = await db.collection('InviteStats').get();
+  const firstDay = dayStr(Date.now() - days * DAY).replace(/-/g, '');
+  let opens = 0;
+  const openers = [];
+  for (const d of stats.docs) {
+    const x = d.data();
+    const n = Object.entries(x.days || {}).reduce((sum, [day, c]) => (day >= firstDay ? sum + (Number(c) || 0) : sum), 0);
+    if (!n) continue;
+    opens += n;
+    openers.push({ code: d.id, n, ios: x.ios || 0, android: x.android || 0, other: x.other || 0 });
+  }
+  console.log(`\nLINK OPENS: ${opens} invite pages opened in the last ${days} days` + (opens ? ' (all-time platform split in brackets)' : ''));
+  for (const o of openers.sort((a, b) => b.n - a.n).slice(0, 10)) {
+    const owner = (await db.collection('Invites').doc(o.code).get()).data() || {};
+    const p = owner.uid ? (await db.collection('Profiles').doc(owner.uid).get()).data() || {} : {};
+    console.log(`  ${String(o.n).padStart(3)}  ${p.displayName || p.username || o.code}  [iPhone ${o.ios}, Android ${o.android}, other ${o.other}]`);
+  }
   console.log(
     '\nColumns: name = has a username, frnd = got a friend, <24h = within a day of signing up,\n' +
       'lit = lit a beacon, rchd = a beacon reached at least one friend, invt = brought someone in,\n' +

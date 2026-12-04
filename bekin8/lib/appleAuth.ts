@@ -60,7 +60,8 @@ export async function signInWithApple() {
   const userDocRef = doc(db, "users", user.uid);
   const userDoc = await getDoc(userDocRef);
 
-  const isNewUser = !userDoc.exists();
+  // A doc holding only the daily "was here" stamp is still a new account (see googleAuth.ts).
+  const isNewUser = !userDoc.exists() || (userDoc.data()?.uid == null && userDoc.data()?.createdAt == null);
 
   if (isNewUser) {
     // Apple may provide name on first sign-in only; email may be hidden (relay).
@@ -68,12 +69,12 @@ export async function signInWithApple() {
     await setDoc(userDocRef, {
       uid: user.uid,
       email: user.email,
-      username: null,
-      hasUsername: false,
+      // Only on a truly empty slate: a username may already have been auto-assigned.
+      ...(userDoc.exists() ? {} : { username: null, hasUsername: false }),
       bonusPosts: 3,
       createdAt: serverTimestamp(),
       ...(await signupMeta("apple")),
-    });
+    }, { merge: true });
     track("sign_up", { method: "apple" });
   }
 

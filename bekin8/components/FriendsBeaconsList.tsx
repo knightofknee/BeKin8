@@ -176,11 +176,11 @@ const FriendBeaconItem = React.memo(function FriendBeaconItem({
         </Text>
         {beacon.timeVoteOpen ? (
           // Voting on the time: the day is only the earliest option, so lead with the vote instead.
-          <Text style={[styles.beaconWhen, styles.voteWhen]} numberOfLines={1}>🗳 Time TBD · tap to vote</Text>
+          <Text style={[styles.beaconWhen, styles.voteWhen]} numberOfLines={1}>🗓 Time TBD · tap to share availability</Text>
         ) : (
           <Text style={styles.beaconWhen} numberOfLines={1}>
-            {dayLabel(beacon.startAt)} - {shortDate(beacon.startAt)}
-            {timeLabel ? ` - ${timeLabel}` : ''}
+            {dayLabel(beacon.startAt)}, {shortDate(beacon.startAt)}
+            {timeLabel ? ` · ${timeLabel}` : ''}
           </Text>
         )}
         <Text style={styles.beaconMsg} numberOfLines={2}>

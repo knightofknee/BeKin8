@@ -5,23 +5,25 @@
 //                 contacts (kept on this device only). The composer opens filled in; they press send.
 //   Share link    the system share sheet.
 //
-// Both send the same thing: one line DESCRIBING the beacon (third person, like the push) and its
-// link. The sheet shows that text up front, so nobody is surprised by what goes out, and it never
+// Both send the same thing (lib/beaconShare composeBeaconText): the sender's own words if they
+// typed any, a line DESCRIBING the beacon (third person, like the push), the web line and link,
+// then the app line. The sheet shows that text up front, so nobody is surprised by what goes out, and it never
 // reads as if the sender wrote it. The link opens the beacon on the web (see the beacon, say
 // "I'm in", chat, no account) and connects them as a friend if they install.
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { ActivityIndicator, Alert, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useTheme } from "../providers/ThemeProvider";
 import { useAuth } from "../providers/AuthProvider";
 import {
-  beaconWhen,
+  beaconHeadline,
+  BEKIN_LINE,
+  WEB_LINE,
   composeBeaconText,
-  describeBeacon,
   getBeaconShareUrl,
   loadTextFriends,
-  pickTextFriend,
+  pickTextFriends,
   saveTextFriends,
   shareBeaconLink,
   textBeacon,
@@ -33,15 +35,20 @@ import { press, success, tap } from "../utils/haptics";
 
 type Props = {
   visible: boolean;
-  onClose: () => void;
+  /** `shared` is true when the beacon actually went out (a text was sent or the link shared). */
+  onClose: (shared?: boolean) => void;
   beacon: ShareableBeacon | null;
   /** Lit with nobody on BeKin to see it: say so, since sharing is the only way anyone finds out. */
   noFriendsYet?: boolean;
+  /** The tour's example (no beacon is lit): the same sheet, with a sample link, that sends nothing. */
+  demo?: boolean;
 };
+
+const DEMO_URL = "https://www.waldgrave.com/bekin/invite/EXAMPLE";
 
 const canText = Platform.OS !== "web";
 
-export default function BeaconShareSheet({ visible, onClose, beacon, noFriendsYet = false }: Props) {
+export default function BeaconShareSheet({ visible, onClose, beacon, noFriendsYet = false, demo = false }: Props) {
   const { colors } = useTheme();
   const { user } = useAuth();
   const insets = useSafeAreaInsets();
@@ -53,8 +60,7 @@ export default function BeaconShareSheet({ visible, onClose, beacon, noFriendsYe
   const [busy, setBusy] = useState<"text" | "link" | "pick" | null>(null);
   // The sender's own optional words: the third part of the text, under their name.
   const [note, setNote] = useState("");
-
-  const description = useMemo(() => (beacon ? describeBeacon(beacon) : ""), [beacon]);
+  const [demoNote, setDemoNote] = useState(false);
 
   const loadUrl = useCallback(() => {
     if (!uid || !beacon) return;
@@ -68,9 +74,16 @@ export default function BeaconShareSheet({ visible, onClose, beacon, noFriendsYe
 
   useEffect(() => {
     if (!visible || !uid || !beacon) return;
+    setNote("");
+    setDemoNote(false);
+    if (demo) {
+      setUrl(DEMO_URL);
+      setUrlFailed(false);
+      loadTextFriends(uid).then(setFriends);
+      return;
+    }
     track("beacon_share_open", { no_friends: noFriendsYet });
     loadUrl();
-    setNote("");
     loadTextFriends(uid).then(setFriends);
   }, [visible, uid, beacon?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -79,20 +92,22 @@ export default function BeaconShareSheet({ visible, onClose, beacon, noFriendsYe
     if (uid) void saveTextFriends(uid, next);
   };
 
+  // Adding people: the system picker comes back after each pick until cancelled, so a whole
+  // group goes in at one sitting (lib/beaconShare pickTextFriends).
   const addFromContacts = async () => {
     if (busy) return;
     tap();
     setBusy("pick");
-    const res = await pickTextFriend();
+    const before = friends.length;
+    let after = before;
+    const res = await pickTextFriends(friends, (next) => { after = next.length; update(next); });
     setBusy(null);
-    if (res.ok) {
-      track("text_friend_added");
-      update([...friends.filter((f) => f.id !== res.friend.id), res.friend]);
-    } else if (res.reason === "no-phone") {
+    if (after > before) track("text_friend_added", { count: after - before });
+    if (res === "no-phone") {
       Alert.alert("No phone number", "That contact has no phone number to text.");
-    } else if (res.reason === "denied") {
+    } else if (res === "denied") {
       Alert.alert("Contacts are off", "Allow contacts for BeKin in Settings to pick people to text.");
-    } else if (res.reason === "unavailable") {
+    } else if (res === "unavailable") {
       Alert.alert("Can't open contacts", "Use Share link instead, and pick people in your messaging app.");
     }
   };
@@ -102,65 +117,70 @@ export default function BeaconShareSheet({ visible, onClose, beacon, noFriendsYe
   const sendText = async () => {
     if (busy || !url || !selected.length || !beacon) return;
     press();
+    if (demo) return setDemoNote(true);
     setBusy("text");
     const res = await textBeacon(selected.map((f) => f.phone), composeBeaconText(beacon!, url, note));
     setBusy(null);
     if (res === "sent") {
       track("beacon_share_text", { count: selected.length });
       success();
-      onClose();
+      onClose(true);
     } else if (res === "unavailable") {
       Alert.alert("This device can't send texts", "Use Share link instead and pick how to send it.");
     }
   };
 
   const shareLink = async () => {
-    if (busy || !url) return;
+    if (busy || !url || !beacon) return;
     press();
+    if (demo) return setDemoNote(true);
     setBusy("link");
-    const shared = await shareBeaconLink(description, url);
+    const shared = await shareBeaconLink(composeBeaconText(beacon, url, note));
     setBusy(null);
     if (shared) {
       track("beacon_share_link");
-      onClose();
+      onClose(true);
     }
   };
 
   const ready = !!url;
 
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={() => onClose()}>
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
-      <Pressable style={st.backdrop} onPress={onClose} accessibilityLabel="Close" />
+      <Pressable style={st.backdrop} onPress={() => onClose()} accessibilityLabel="Close" />
       <View style={[st.sheet, { backgroundColor: colors.card, paddingBottom: Math.max(insets.bottom, 12) + 8 }]}>
         <View style={[st.grabber, { backgroundColor: colors.border }]} />
         <View style={st.headerRow}>
           <Text style={[st.title, { color: colors.text }]}>Share your beacon</Text>
-          <Pressable onPress={onClose} hitSlop={10} accessibilityRole="button" accessibilityLabel="Close">
+          <Pressable onPress={() => onClose()} hitSlop={10} accessibilityRole="button" accessibilityLabel="Close">
             <Ionicons name="close" size={24} color={colors.subtle} />
           </Pressable>
         </View>
         <Text style={[st.sub, { color: colors.subtle }]}>
           {noFriendsYet
-            ? "Nobody on BeKin can see it yet. Send it to the people you want there: they can open it and say they're in without the app."
-            : "For people who aren't on BeKin yet. They can open it and say they're in without the app."}
+            ? "Nobody on BeKin can see it yet. Send it to the people you want there: they can RSVP and chat on a web page, no download."
+            : "For people who aren't on BeKin yet. They can RSVP and chat on a web page, no download."}
         </Text>
 
-        {/* Exactly what goes out, in its three parts: the beacon, BeKin's line, the sender's own. */}
+        {/* Exactly what goes out, top to bottom: the sender's own words (if any), the beacon, the
+            web line and link for people who won't download, then the app for people who want more. */}
         <View style={[st.preview, { backgroundColor: colors.inputBg, borderColor: colors.border }]}>
           <Text style={[st.previewLabel, { color: colors.subtle }]}>WHAT THEY GET</Text>
+          <TextInput
+            value={note}
+            onChangeText={setNote}
+            placeholder="Add your own words (optional)"
+            placeholderTextColor={colors.subtle}
+            style={[st.noteInput, { color: colors.text, borderBottomColor: colors.border }]}
+            multiline
+            maxLength={300}
+            accessibilityLabel="Your own words, at the top of the message"
+          />
           <Text style={[st.previewText, { color: colors.text }]}>
-            {beacon ? `${beacon.ownerName.trim() || "A friend"} lit a beacon on BeKin: ${beaconWhen(beacon)}.` : ""}
+            {beacon ? beaconHeadline(beacon) : ""}
           </Text>
-          {beacon && (beacon.message || "").trim() ? (
-            <Text style={[st.previewText, { color: colors.text }]}>
-              <Text style={st.previewTag}>Description: </Text>
-              {(beacon.message || "").trim()}
-            </Text>
-          ) : null}
-          <Text style={[st.previewText, { color: colors.text, marginTop: 10 }]}>
-            Download the app to avoid group chat
-          </Text>
+          <Text style={[st.previewText, { color: colors.text, marginTop: 10 }]}>{WEB_LINE}</Text>
           {urlFailed ? (
             <Pressable onPress={loadUrl} hitSlop={8}>
               <Text style={[st.previewLink, { color: colors.error }]}>Couldn&apos;t make the link. Tap to retry.</Text>
@@ -170,29 +190,12 @@ export default function BeaconShareSheet({ visible, onClose, beacon, noFriendsYe
               {url ?? "Making the link…"}
             </Text>
           )}
-          {canText ? (
-            <View style={[st.noteRow, { borderTopColor: colors.border }]}>
-              <Text style={[st.previewText, st.previewTag, { color: colors.text }]}>
-                {(beacon?.ownerName.trim() || "You")}:
-              </Text>
-              <TextInput
-                value={note}
-                onChangeText={setNote}
-                placeholder="Add your own words (optional)"
-                placeholderTextColor={colors.subtle}
-                style={[st.noteInput, { color: colors.text }]}
-                multiline
-                maxLength={300}
-                accessibilityLabel="Your own words, added to the text"
-              />
-            </View>
-          ) : null}
+          <Text style={[st.previewText, { color: colors.text, marginTop: 10 }]}>{BEKIN_LINE}</Text>
         </View>
 
         {canText ? (
           <>
-            <Text style={[st.section, { color: colors.text }]}>Text people</Text>
-            <ScrollView style={st.chipsScroll} contentContainerStyle={st.chips} keyboardShouldPersistTaps="handled">
+            <ScrollView style={[st.chipsScroll, { marginTop: 14 }]} contentContainerStyle={st.chips} keyboardShouldPersistTaps="handled">
               {friends.map((f) => (
                 <View key={f.id} style={st.chipWrap}>
                   <Pressable
@@ -231,31 +234,29 @@ export default function BeaconShareSheet({ visible, onClose, beacon, noFriendsYe
                 ) : (
                   <Ionicons name="add" size={18} color={colors.primary} />
                 )}
-                <Text style={[st.chipTxt, { color: colors.primary }]}>From contacts</Text>
+                <Text style={[st.chipTxt, { color: colors.primary }]}>Add from contacts</Text>
               </Pressable>
             </ScrollView>
-            <Text style={[st.fine, { color: colors.subtle }]}>
-              People you add stay here for next time, on this phone only. The text opens in Messages for you to send.
-            </Text>
+            {/* Two ways out, two buttons: a group text to the contacts picked above (off until
+                someone is picked), or the link through the system share sheet. */}
             <Pressable
               onPress={sendText}
-              disabled={!ready || !selected.length || !!busy}
+              disabled={!!busy || !selected.length || !ready}
               style={({ pressed }) => [
                 st.primary,
                 { backgroundColor: colors.primary },
-                (!ready || !selected.length) && { opacity: 0.45 },
+                (!selected.length || !ready) && { opacity: 0.4 },
                 pressed && { opacity: 0.85 },
               ]}
               accessibilityRole="button"
+              accessibilityState={{ disabled: !selected.length || !ready }}
             >
               {busy === "text" ? (
                 <ActivityIndicator color="#fff" />
               ) : (
                 <>
-                  <Ionicons name="chatbubble-outline" size={18} color="#fff" />
-                  <Text style={st.primaryTxt}>
-                    {selected.length ? `Text ${selected.length === 1 ? selected[0].name : `${selected.length} people`}` : "Pick someone to text"}
-                  </Text>
+                  <Ionicons name="chatbubbles-outline" size={18} color="#fff" />
+                  <Text style={st.primaryTxt}>{selected.length === 1 ? "Send text" : "Send group text"}</Text>
                 </>
               )}
             </Pressable>
@@ -282,6 +283,11 @@ export default function BeaconShareSheet({ visible, onClose, beacon, noFriendsYe
             </>
           )}
         </Pressable>
+        {demo ? (
+          <Text style={[st.fine, { color: demoNote ? colors.text : colors.subtle, textAlign: "center" }]}>
+            {demoNote ? "This is an example, so nothing was sent. Light your beacon to share it for real." : "Example. Nothing is sent from here."}
+          </Text>
+        ) : null}
       </View>
       </KeyboardAvoidingView>
     </Modal>
@@ -299,9 +305,7 @@ const st = StyleSheet.create({
   previewLabel: { fontSize: 11, fontWeight: "800", letterSpacing: 0.6, marginBottom: 6 },
   previewText: { fontSize: 15, lineHeight: 21 },
   previewLink: { fontSize: 13, marginTop: 2 },
-  previewTag: { fontWeight: "800" },
-  noteRow: { flexDirection: "row", alignItems: "flex-start", gap: 6, marginTop: 10, paddingTop: 10, borderTopWidth: StyleSheet.hairlineWidth },
-  noteInput: { flex: 1, fontSize: 15, lineHeight: 21, padding: 0, minHeight: 21 },
+  noteInput: { fontSize: 15, lineHeight: 21, padding: 0, paddingBottom: 10, marginBottom: 10, minHeight: 31, borderBottomWidth: StyleSheet.hairlineWidth },
   section: { fontSize: 15, fontWeight: "800", marginTop: 16, marginBottom: 8 },
   chipsScroll: { maxHeight: 148 },
   chips: { flexDirection: "row", flexWrap: "wrap", gap: 10, paddingTop: 7, paddingRight: 7 },

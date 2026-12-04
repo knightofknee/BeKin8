@@ -54,6 +54,13 @@ export async function ucsName(): Promise<string> {
   return String((res.data as any)?.name ?? '');
 }
 
+/** The name they already have there, or null. Unlike {@link ucsName} it never creates one. */
+export async function ucsNamePeek(): Promise<string | null> {
+  const res = await httpsCallable(getFunctions(), 'ucsName', { timeout: 65_000 })({ peek: true });
+  const name = (res.data as any)?.name;
+  return typeof name === 'string' && name ? name : null;
+}
+
 /** A dozen other names to shuffle through. */
 export async function ucsNameOptions(): Promise<string[]> {
   const res = await httpsCallable(getFunctions(), 'ucsName', { timeout: 65_000 })({ options: true });
@@ -70,27 +77,47 @@ export async function ucsChooseName(name: string): Promise<string> {
 /**
  * Shuffle the complaint name: steps through a batch of options (fetching another batch when it
  * runs out) and takes each one as it is shown. `set` gets the new name at once and the old one
- * back if the pick is refused (one new name a day once you have posted under the current one).
+ * back if the pick is refused. `onBusy` flips true while a shuffle is in flight (taps are ignored
+ * then), so the button can show a spinner instead of looking dead.
  */
-export function makeNameShuffler(get: () => string | null, set: (n: string | null) => void, onError: (msg: string) => void) {
+export function makeNameShuffler(
+  get: () => string | null,
+  set: (n: string | null) => void,
+  onError: (msg: string) => void,
+  onBusy?: (busy: boolean) => void
+) {
   let queue: string[] = [];
+  // The next batch, fetched ahead as the current one runs out, so no tap waits on it.
+  let refill: Promise<string[]> | null = null;
   let busy = false;
   return async () => {
     if (busy) return;
     busy = true;
+    onBusy?.(true);
     const before = get();
     try {
+      if (!queue.length && refill) queue = await refill;
+      refill = null;
       if (!queue.length) queue = await ucsNameOptions();
       const next = queue.shift();
       if (!next) return;
       set(next);
       await ucsChooseName(next);
+      if (!queue.length) refill = ucsNameOptions().catch(() => []);
     } catch (e: any) {
       set(before);
       queue = [];
+      refill = null;
       onError(e?.message ?? 'Try again in a moment.');
     } finally {
       busy = false;
+      onBusy?.(false);
     }
   };
+}
+
+/** Delete one of your complaints: off the Universal Complaint System, and its BeKin post with it. */
+export async function ucsDelete(submissionId: string): Promise<{ deleted: boolean; postId: string | null }> {
+  const res = await httpsCallable(getFunctions(), 'ucsDelete', { timeout: 125_000 })({ submissionId });
+  return res.data as { deleted: boolean; postId: string | null };
 }

@@ -202,6 +202,8 @@ PODS:
     - ExpoModulesCore
   - ExpoAudio (55.0.18):
     - ExpoModulesCore
+  - ExpoCalendar (55.0.19):
+    - ExpoModulesCore
   - ExpoClipboard (55.0.17):
     - ExpoModulesCore
   - ExpoContacts (55.0.18):
@@ -2701,6 +2703,7 @@ DEPENDENCIES:
   - ExpoAppleAuthentication (from `../node_modules/expo-apple-authentication/ios`)
   - ExpoAsset (from `../node_modules/expo-asset/ios`)
   - ExpoAudio (from `../node_modules/expo-audio/ios`)
+  - ExpoCalendar (from `../node_modules/expo-calendar/ios`)
   - ExpoClipboard (from `../node_modules/expo-clipboard/ios`)
   - ExpoContacts (from `../node_modules/expo-contacts/ios`)
   - ExpoCrypto (from `../node_modules/expo-crypto/ios`)
@@ -2869,6 +2872,8 @@ EXTERNAL SOURCES:
     :path: "../node_modules/expo-asset/ios"
   ExpoAudio:
     :path: "../node_modules/expo-audio/ios"
+  ExpoCalendar:
+    :path: "../node_modules/expo-calendar/ios"
   ExpoClipboard:
     :path: "../node_modules/expo-clipboard/ios"
   ExpoContacts:
@@ -3109,6 +3114,7 @@ SPEC CHECKSUMS:
   ExpoAppleAuthentication: a609c7b8d44e28b5661842c9cc03c2121c305e4a
   ExpoAsset: f3c42967e877b950418c217508ac1c6f32be4f99
   ExpoAudio: 507b44eb640d1e0e49d55f38d0b153d3b1fd0f2b
+  ExpoCalendar: 66f3645b070098da348887c2f48a309a9b6ee0cc
   ExpoClipboard: ded290c5207322d41d34da299a0aeda94d6680e3
   ExpoContacts: 5a62f9bb9fa1af40cafdb51e363adeb4845d22ab
   ExpoCrypto: 219209dfd0fef126db1627b1b9ac989d6a3ce2d0

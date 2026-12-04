@@ -68,17 +68,21 @@ export async function signInWithGoogle() {
     const userDocRef = doc(db, "users", user.uid);
     const userDoc = await getDoc(userDocRef);
 
-    if (!userDoc.exists()) {
-      // Match the exact structure from signup.tsx
+    // "New" also covers a doc that holds nothing but the daily "was here" stamp: the root layout
+    // writes that the moment a user appears, and it can land before this check, which used to make
+    // a brand-new account look existing (no createdAt, no signup method, no starting bonus posts).
+    if (!userDoc.exists() || (userDoc.data()?.uid == null && userDoc.data()?.createdAt == null)) {
+      // Match the exact structure from signup.tsx. merge: never wipe what already landed (the
+      // stamp, an auto-assigned username, who invited them).
       await setDoc(userDocRef, {
         uid: user.uid,
         email: user.email,
-        username: null,
-        hasUsername: false,
+        // Only on a truly empty slate: a username may already have been auto-assigned.
+        ...(userDoc.exists() ? {} : { username: null, hasUsername: false }),
         bonusPosts: 3,
         createdAt: serverTimestamp(),
         ...(await signupMeta("google")),
-      });
+      }, { merge: true });
       track("sign_up", { method: "google" });
     }
 

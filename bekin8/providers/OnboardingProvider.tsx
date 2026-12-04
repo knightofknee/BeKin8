@@ -2,6 +2,7 @@
 // Tracks the "base setup" the user must finish to actually get value from BeKin: pick a username,
 // add a friend, and turn on notifications. Drives the setup bar (which persists until all three are
 // done, independent of whether the tour was watched) and the setup tour's auto-advancing steps.
+import { DEV_SETUP, devNotifOverride } from "../lib/devFresh";
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { AppState, Platform } from "react-native";
 import { collection, onSnapshot, query, where } from "firebase/firestore";
@@ -30,6 +31,16 @@ type OnboardingCtx = {
   firstIncomplete: OnboardingStep | null;
   /** True once username, friend count, and notification permission have all been resolved once. */
   loaded: boolean;
+  /** Connected to anyone at all, the creator added through "Add Brian" included. */
+  hasAnyFriend: boolean;
+  /**
+   * The only connection is Brian, added through the "Add Brian" button. That is a preview of the
+   * app with a friend in it, not the user's own people, so the "friend" step stays open and the
+   * prompts to share stay on.
+   */
+  onlyStarterFriend: boolean;
+  /** How many friends of the user's own (the Add-Brian starter not counted). */
+  ownFriendCount: number;
   /** Re-check the OS notification permission (call after an in-app enable attempt). */
   refresh: () => void;
 };
@@ -41,6 +52,9 @@ const DEFAULT: OnboardingCtx = {
   allDone: false,
   firstIncomplete: null,
   loaded: false,
+  hasAnyFriend: false,
+  onlyStarterFriend: false,
+  ownFriendCount: 0,
   refresh: () => {},
 };
 
@@ -48,7 +62,12 @@ const Ctx = createContext<OnboardingCtx>(DEFAULT);
 
 export const OnboardingProvider: React.FC<React.PropsWithChildren> = ({ children }) => {
   const { user, profile, profileLoaded } = useAuth();
+  // hasFriend = a friend of the user's OWN. The creator added through the "Add Brian" button is
+  // counted apart (hasStarter): the server marks that edge `via: 'creator'` and the user's side
+  // of the friend doc `starter: true` (functions addFriendMutual).
   const [hasFriend, setHasFriend] = useState(false);
+  const [hasStarter, setHasStarter] = useState(false);
+  const [ownFriendCount, setOwnFriendCount] = useState(0);
   const [friendLoaded, setFriendLoaded] = useState(false);
   const [notifGranted, setNotifGranted] = useState(false);
   // True when the OS permission is permanently denied (denied AND can no longer prompt). We treat
@@ -66,32 +85,51 @@ export const OnboardingProvider: React.FC<React.PropsWithChildren> = ({ children
     const uid = user?.uid;
     if (!uid) {
       setHasFriend(false);
+      setHasStarter(false);
+      setOwnFriendCount(0);
       setFriendLoaded(false);
       return;
     }
-    let edgeCount = 0;
-    let subCount = 0;
+    // Own friends by uid from each source, and the starter (Add Brian) uids apart. A uid marked as
+    // the starter in either source is the starter, so the two sources can't disagree into "own".
+    let edgeOwn = new Set<string>();
+    let subOwn = new Set<string>();
+    let edgeStarter = new Set<string>();
+    let subStarter = new Set<string>();
     let edgeReady = false;
     let subReady = false;
     const apply = () => {
-      setHasFriend(edgeCount > 0 || subCount > 0);
+      const starter = new Set<string>([...edgeStarter, ...subStarter]);
+      const own = new Set([...edgeOwn, ...subOwn].filter((u) => !starter.has(u)));
+      setHasFriend(own.size > 0);
+      setOwnFriendCount(own.size);
+      setHasStarter(starter.size > 0);
       if (edgeReady && subReady) setFriendLoaded(true);
     };
     // array-contains only (no state filter, so no composite index and legacy edges count).
     const unsubEdges = onSnapshot(
       query(collection(db, "FriendEdges"), where("uids", "array-contains", uid)),
       (snap) => {
-        let c = 0;
+        const own = new Set<string>();
+        const starter = new Set<string>();
         snap.forEach((d) => {
-          const st = (d.data() as any)?.state;
-          if (st === "accepted" || st == null) c += 1;
+          const data = d.data() as any;
+          const st = data?.state;
+          if (st !== "accepted" && st != null) return;
+          const other = (Array.isArray(data?.uids) ? data.uids : []).find((u: unknown) => u !== uid);
+          const key = typeof other === "string" && other ? other : d.id;
+          // The creator's own side of these edges is just a friend to him.
+          const isStarter = data?.via === "creator" && data?.creatorUid !== uid;
+          (isStarter ? starter : own).add(key);
         });
-        edgeCount = c;
+        edgeOwn = own;
+        edgeStarter = starter;
         edgeReady = true;
         apply();
       },
       () => {
-        edgeCount = 0;
+        edgeOwn = new Set();
+        edgeStarter = new Set();
         edgeReady = true;
         apply();
       }
@@ -99,12 +137,21 @@ export const OnboardingProvider: React.FC<React.PropsWithChildren> = ({ children
     const unsubSub = onSnapshot(
       collection(db, "users", uid, "friends"),
       (snap) => {
-        subCount = snap.size;
+        const own = new Set<string>();
+        const starter = new Set<string>();
+        snap.forEach((d) => {
+          const data = d.data() as any;
+          const key = typeof data?.uid === "string" && data.uid ? data.uid : d.id;
+          (data?.starter === true ? starter : own).add(key);
+        });
+        subOwn = own;
+        subStarter = starter;
         subReady = true;
         apply();
       },
       () => {
-        subCount = 0;
+        subOwn = new Set();
+        subStarter = new Set();
         subReady = true;
         apply();
       }
@@ -165,8 +212,8 @@ export const OnboardingProvider: React.FC<React.PropsWithChildren> = ({ children
   const hasUsername = !!profile?.username?.trim();
   const steps: OnboardingStep[] = [
     { key: "username", label: "Pick a username", done: hasUsername },
-    { key: "friend", label: "Add a friend", done: hasFriend },
-    { key: "notifications", label: "Turn on notifications", done: notifGranted || notifBlocked },
+    { key: "friend", label: "Add a friend", done: DEV_SETUP?.friend ?? hasFriend },
+    { key: "notifications", label: "Turn on notifications", done: devNotifOverride() ?? (notifGranted || notifBlocked) },
   ];
   const doneCount = steps.filter((s) => s.done).length;
   const firstIncomplete = steps.find((s) => !s.done) ?? null;
@@ -175,7 +222,18 @@ export const OnboardingProvider: React.FC<React.PropsWithChildren> = ({ children
 
   return (
     <Ctx.Provider
-      value={{ steps, doneCount, total: steps.length, allDone, firstIncomplete, loaded, refresh: checkNotif }}
+      value={{
+        steps,
+        doneCount,
+        total: steps.length,
+        allDone,
+        firstIncomplete,
+        loaded,
+        hasAnyFriend: hasFriend || hasStarter,
+        onlyStarterFriend: hasStarter && !hasFriend,
+        ownFriendCount,
+        refresh: checkNotif,
+      }}
     >
       {children}
     </Ctx.Provider>

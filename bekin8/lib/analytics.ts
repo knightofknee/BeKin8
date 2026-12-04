@@ -40,6 +40,7 @@ export type FunnelEvent =
   | "friend_added"
   | "invite_share"
   | "invite_redeemed"
+  | "friend_notice_shown"
   | "beacon_lit"
   | "beacon_share_open"
   | "beacon_share_text"

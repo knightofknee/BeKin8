@@ -2,6 +2,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Dimensions,
+  Keyboard,
   Platform,
   StyleSheet,
   Text,
@@ -14,7 +16,7 @@ import {
 } from "react-native";
 import { WEB_WHITE_KNOB } from "@/components/ui/webSwitch";
 import { useRouter } from "expo-router";
-import { SafeAreaView } from "react-native-safe-area-context";
+import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { auth, db } from "../firebase.config";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import {
@@ -42,10 +44,13 @@ import FriendGroupEditor, { type FriendGroup } from "@/components/FriendGroupEdi
 import FriendCelebration from "@/components/FriendCelebration";
 import BottomBar from "@/components/BottomBar";
 import { useAuth } from "../providers/AuthProvider";
+import UnconfirmedEmailCard from "../components/UnconfirmedEmailCard";
+import GroupTextSheet, { canTextGroup } from "../components/GroupTextSheet";
 import { useTheme } from "../providers/ThemeProvider";
 import { useOnline } from "../providers/NetworkProvider";
 import { tap } from "../utils/haptics";
-import { prefetchMyInviteCode } from "../lib/inviteLink";
+import { prefetchMyInviteCode, redeemInviteCode } from "../lib/inviteLink";
+import { track } from "../lib/analytics";
 import TutorialResumeBanner from "@/components/tutorial/TutorialResumeBanner";
 import { useSetupTour } from "@/components/tutorial/setupTour";
 import { useTour } from "../providers/TourProvider";
@@ -69,6 +74,7 @@ const BOTTOM_BAR_SPACE = 90; // <-- extra scroll space so footer clears BottomBa
 export default function FriendsScreen() {
   const { user, initialized, profile, profileLoaded } = useAuth();
   const { colors: tc } = useTheme();
+  const insets = useSafeAreaInsets();
   const online = useOnline();
   const [notifyByUid, setNotifyByUid] = useState<Record<string, boolean>>({});
   const [notifyAllBeacons, setNotifyAllBeacons] = useState(false);
@@ -140,9 +146,16 @@ export default function FriendsScreen() {
   }, [profileLoaded, inviteCode, currentUsername, user?.uid]);
 
   // Setup-tour steps on this screen spotlight the username block and the add-a-friend card (both
-  // registered inside FriendsProfileAndInvite). The page doesn't hand-scroll while a tour runs, so
-  // bring the spotlighted card near the top, under the status bar, when its step starts.
-  const { isActive: tourActive, currentStepTarget, measureTarget } = useTour();
+  // registered inside FriendsProfileAndInvite). The page doesn't hand-scroll during the username
+  // step, so bring the spotlighted block near the top, under the status bar, when its step starts.
+  // The ADD-A-FRIEND step pins the tour's text box at the top of the screen and the real card has
+  // to be usable BELOW it: the list gets enough top room to put the card just under the box
+  // (calloutBottom, reported by the tour), and stays hand-scrollable so every part of the card
+  // (Share, the QR, adding by username) can be reached. With the keyboard up, the card's bottom
+  // (the username field) is lifted clear of it.
+  const { isActive: tourActive, currentStepTarget, measureTarget, calloutBottom } = useTour();
+  const addCardStep = tourActive && currentStepTarget === "friends-add-card";
+  const tourTopRoom = addCardStep && calloutBottom > 0 ? calloutBottom + 14 : 0;
   const { startSetup } = useSetupTour();
   const listRef = useRef<FlatList>(null);
   const scrollYRef = useRef(0);
@@ -156,15 +169,34 @@ export default function FriendsScreen() {
     const bring = async () => {
       const r = await measureTarget(currentStepTarget);
       if (!r) return;
-      const delta = r.y - 120;
+      // The add-a-friend card sits just under the tour's text box (+8 for the spotlight ring).
+      const wantY = currentStepTarget === "friends-add-card" && tourTopRoom > 0 ? tourTopRoom + 8 : 120;
+      const delta = r.y - wantY;
       // SNAP, don't glide: an animated scroll made the ring + callout chase the content.
       if (Math.abs(delta) > 12) listRef.current?.scrollToOffset({ offset: Math.max(0, scrollYRef.current + delta), animated: false });
     };
     const t0 = setTimeout(bring, 30);
     const t1 = setTimeout(bring, 320);
-    return () => { clearTimeout(t0); clearTimeout(t1); };
-  }, [currentStepTarget, measureTarget]);
+    // Typing in the card (add by username): lift its bottom above the keyboard and the tour's
+    // button, which rides on top of the keyboard; put it back when the keyboard goes.
+    const lift = async (kbHeight: number) => {
+      const r = await measureTarget(currentStepTarget);
+      if (!r) return;
+      const clearBottom = Dimensions.get("window").height - kbHeight - 52 - 8 - 14;
+      const over = r.y + r.height - clearBottom;
+      if (over > 0) listRef.current?.scrollToOffset({ offset: scrollYRef.current + over, animated: true });
+    };
+    const subs =
+      currentStepTarget === "friends-add-card"
+        ? [
+            Keyboard.addListener("keyboardDidShow", (e) => { void lift(e.endCoordinates?.height ?? 0); }),
+            Keyboard.addListener("keyboardDidHide", () => { void bring(); }),
+          ]
+        : [];
+    return () => { clearTimeout(t0); clearTimeout(t1); subs.forEach((x) => x.remove()); };
+  }, [currentStepTarget, measureTarget, tourTopRoom]);
 
+  const [groupTextOpen, setGroupTextOpen] = useState(false);
   const handleShareInvite = async () => {
     const uid = auth.currentUser?.uid;
     if (!uid) return;
@@ -560,6 +592,41 @@ export default function FriendsScreen() {
     const me = auth.currentUser;
     if (!me) return showMessage("Please log in first.", "error");
     if (!hasProfileUsername) return showMessage("Set a username first.", "error");
+
+    // A pasted friend link goes here too. On iPhone, a link tapped BEFORE installing only connects
+    // the two by a network match at first launch, which can miss (a different network, Private
+    // Relay). This is the way back in: paste the link (or the whole text it came in) and it
+    // connects, exactly as tapping it with the app installed would.
+    const link = /waldgrave\.com\/bekin\/invite\/([A-Za-z0-9]{6})(?![A-Za-z0-9])/i.exec(input);
+    if (link) {
+      try {
+        setBusy(true);
+        const token = /[?&]b=([a-z0-9]{16})(?![a-z0-9])/.exec(input);
+        const res = await redeemInviteCode(link[1].toUpperCase(), { beaconToken: token ? token[1] : undefined, via: "link" });
+        if (res.ok) {
+          setName("");
+          if (!res.already) track("invite_redeemed", { via: "paste", beacon: !!res.beaconId });
+          showMessage(
+            res.already
+              ? "You're already friends."
+              : `You and ${res.inviterUsername ? `@${res.inviterUsername}` : "your friend"} are now friends!`,
+            "success"
+          );
+          if (res.beaconId) router.navigate(`/home?beaconId=${encodeURIComponent(res.beaconId)}`);
+        } else if (res.error === "SELF") {
+          showMessage("That's your own link.", "error");
+        } else if (res.error === "RATE_LIMITED") {
+          showMessage("Too many tries. Give it a while.", "error");
+        } else {
+          showMessage("That link didn't work. Ask them to send it again.", "error");
+        }
+      } catch {
+        showMessage("That link didn't work. Check your connection.", "error");
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
 
     try {
       setBusy(true);
@@ -1093,6 +1160,7 @@ export default function FriendsScreen() {
     // faked the notch clearance with paddingTop 70, so rows scrolled up BEHIND the status bar and
     // collided with the clock. Clipping at the top inset keeps the clock clear at every offset.
     <SafeAreaView style={{ flex: 1, backgroundColor: tc.bg }} edges={["top", "left", "right"]}>
+      <GroupTextSheet visible={groupTextOpen} onClose={() => setGroupTextOpen(false)} inviteCode={inviteCode ?? profile?.inviteCode} />
       <FlatList
         ref={listRef}
         data={visibleFriends}
@@ -1127,6 +1195,9 @@ export default function FriendsScreen() {
             />
             <Text style={[styles.header, { color: tc.text }]}>Friends</Text>
 
+            {/* Email sign-ups that have not confirmed yet: the address, and a way to fix a typo. */}
+            <UnconfirmedEmailCard />
+
             {/* Username + Invite. Its tour targets (friends-username / friends-profile / friends-add)
                 are registered inside the component. */}
             <FriendsProfileAndInvite
@@ -1144,6 +1215,7 @@ export default function FriendsScreen() {
               busySend={busy}
               inviteCode={inviteCode ?? profile?.inviteCode ?? null}
               onShareInvite={handleShareInvite}
+              onTextGroup={canTextGroup ? () => setGroupTextOpen(true) : undefined}
               message={message}
             />
 
@@ -1254,14 +1326,16 @@ export default function FriendsScreen() {
         ListFooterComponent={<View style={{ height: 16 }} />}
         contentContainerStyle={{
           padding: SCREEN_PAD,
-          paddingTop: 10, // the top inset now comes from the SafeAreaView above
+          // the top inset comes from the SafeAreaView above; during the tour's add-a-friend step
+          // the card starts below the tour's pinned text box instead (see tourTopRoom)
+          paddingTop: tourTopRoom > 0 ? Math.max(10, tourTopRoom - insets.top) : 10,
           paddingBottom: BOTTOM_BAR_SPACE, // ✅ ensures the last row clears BottomBar
           rowGap: 14,
         }}
         style={{ flex: 1 }}
         // The tour drives positioning while it's active (see the effect above); hand-scrolling
         // under the spotlight just slid content out of the ring and looked broken.
-        scrollEnabled={!tourActive}
+        scrollEnabled={!tourActive || addCardStep}
         onScroll={(e) => { scrollYRef.current = e.nativeEvent.contentOffset.y; }}
         scrollEventThrottle={16}
         keyboardShouldPersistTaps="handled"

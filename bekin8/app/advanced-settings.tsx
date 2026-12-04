@@ -27,27 +27,31 @@ import { getFunctions, httpsCallable } from "firebase/functions";
 import { signOut } from "firebase/auth";
 import BottomBar from "../components/BottomBar";
 import { SCREEN_PAD } from "../components/ui/layout";
-import { useTheme } from "../providers/ThemeProvider";
+import { Ionicons } from "@expo/vector-icons";
+import { useTheme, type ThemePref } from "../providers/ThemeProvider";
 import { selection } from "../utils/haptics";
-import { makeNameShuffler, ucsName } from "../lib/ucs/api";
+import { makeNameShuffler, ucsNamePeek } from "../lib/ucs/api";
 
 const FEEDBACK_URL = "https://forms.gle/7Lyih79emL37g2ke8";
 
 export default function AdvancedSettingsScreen() {
-  const { colors } = useTheme();
+  const { colors, pref, setPref } = useTheme();
   const router = useRouter();
   const functions = getFunctions();
 
   // Their name on the Universal Complaint System (complaint posts). Shuffle swaps it; once they
-  // have posted under a name, the next one applies to new complaints only (one new name a day).
+  // have posted under a name, the next one applies to new complaints only. No limit on changes.
   const [complaintName, setComplaintName] = useState<string | null>(null);
   const complaintNameRef = useRef<string | null>(null);
   complaintNameRef.current = complaintName;
+  // Peek only: asking the normal way would sign up everyone who opens this screen (the theme
+  // picker lives here too). No name yet means they have not used complaint mode: no row.
   useEffect(() => {
-    ucsName().then((n) => setComplaintName(n || null)).catch(() => {});
+    ucsNamePeek().then(setComplaintName).catch(() => {});
   }, []);
+  const [shuffling, setShuffling] = useState(false);
   const shuffleComplaintName = useMemo(
-    () => makeNameShuffler(() => complaintNameRef.current, setComplaintName, (msg) => Alert.alert("Couldn't change your name", msg)),
+    () => makeNameShuffler(() => complaintNameRef.current, setComplaintName, (msg) => Alert.alert("Couldn't change your name", msg), setShuffling),
     []
   );
 
@@ -60,9 +64,42 @@ export default function AdvancedSettingsScreen() {
     if (!uid) return;
     const unsub = onSnapshot(doc(db, "Profiles", uid), (snap) => {
       if (snap.exists()) setFofEnabled(!!(snap.data() as any)?.friendsOfFriendsPosts);
+      if (snap.exists()) setPublicOn((snap.data() as any)?.publicProfile === true);
     });
     return unsub;
   }, []);
+
+  // Public profile (Profiles/{uid}.publicProfile): anyone public can see my posts and follow me, I
+  // can follow them, and the nav bar gains the Search tab. Hidden here for now on purpose.
+  const [publicOn, setPublicOn] = useState(false);
+  const [publicBusy, setPublicBusy] = useState(false);
+  const setPublic = async (val: boolean) => {
+    const uid = auth.currentUser?.uid;
+    if (!uid || publicBusy) return;
+    setPublicOn(val);
+    setPublicBusy(true);
+    try {
+      await setDoc(doc(db, "Profiles", uid), { publicProfile: val, updatedAt: serverTimestamp() }, { merge: true });
+    } catch {
+      setPublicOn(!val);
+      Alert.alert("That didn't save", "Check your connection and try again.");
+    } finally {
+      setPublicBusy(false);
+    }
+  };
+  const handleTogglePublic = (val: boolean) => {
+    selection();
+    if (!val) { void setPublic(false); return; }
+    // Going public opens up everything already posted, in one tap: say so first.
+    Alert.alert(
+      "Make your profile public?",
+      "Everything you have posted, past posts and complaints on your profile included, becomes visible to anyone with a public profile. Your beacons stay friends only.",
+      [
+        { text: "Cancel", style: "cancel" },
+        { text: "Go public", onPress: () => void setPublic(true) },
+      ]
+    );
+  };
 
   const handleToggleFriendsOfFriends = async (val: boolean) => {
     selection();
@@ -193,20 +230,67 @@ export default function AdvancedSettingsScreen() {
               {...WEB_WHITE_KNOB}
             />
           </View>
+          <View style={[s.row, s.rowBetween, { borderBottomColor: colors.border }]}>
+            <View style={{ flex: 1, paddingRight: 12 }}>
+              <Text style={[s.link, { color: colors.primary }]}>Public profile</Text>
+              <Text style={[s.rowSub, { color: colors.subtle }]}>
+                Anyone with a public profile can see your posts and follow you, and you can follow them. Adds a Search tab with posts from public profiles. Your beacons stay friends only.
+              </Text>
+            </View>
+            <Switch
+              value={publicOn}
+              onValueChange={handleTogglePublic}
+              disabled={publicBusy}
+              trackColor={{ false: colors.border, true: colors.primary }}
+              thumbColor="#fff"
+              accessibilityLabel="Public profile"
+              {...WEB_WHITE_KNOB}
+            />
+          </View>
 
           <View style={[s.divider, { backgroundColor: colors.border }]} />
 
-          <Text style={[s.h2, { color: colors.text }]}>Complaints</Text>
-          <View style={[s.row, s.rowBetween, { borderBottomColor: colors.border }]}>
-            <View style={{ flex: 1, paddingRight: 12 }}>
-              <Text style={[s.link, { color: colors.text }]}>{complaintName ?? "Complaint name"}</Text>
-              <Text style={[s.rowSub, { color: colors.subtle }]}>
-                Your name on the Universal Complaint System. Complaints you already posted keep the name they went up under.
-              </Text>
-            </View>
-            <Pressable onPress={() => { selection(); shuffleComplaintName(); }} disabled={!complaintName} hitSlop={8} accessibilityRole="button" accessibilityLabel="Shuffle your complaint name">
-              <Text style={[s.link, { color: colors.primary, opacity: complaintName ? 1 : 0.4 }]}>Shuffle</Text>
-            </Pressable>
+          {complaintName ? (
+            <>
+              <Text style={[s.h2, { color: colors.text }]}>Complaints</Text>
+              <View style={[s.row, s.rowBetween, { borderBottomColor: colors.border }]}>
+                <View style={{ flex: 1, paddingRight: 12 }}>
+                  <Text style={[s.link, { color: colors.text }]}>{complaintName ?? "Complaint name"}</Text>
+                  <Text style={[s.rowSub, { color: colors.subtle }]}>
+                    Your name on the Universal Complaint System. Complaints you already posted keep the name they went up under.
+                  </Text>
+                </View>
+                <Pressable onPress={() => { selection(); shuffleComplaintName(); }} disabled={!complaintName || shuffling} hitSlop={8} accessibilityRole="button" accessibilityLabel="Shuffle your complaint name" accessibilityState={{ busy: shuffling }}>
+                  {/* While working, the word stays in place but invisible so nothing shifts. */}
+                  <Text style={[s.link, { color: colors.primary, opacity: shuffling ? 0 : complaintName ? 1 : 0.4 }]}>Shuffle</Text>
+                  {shuffling ? <ActivityIndicator size="small" color={colors.primary} style={StyleSheet.absoluteFill} /> : null}
+                </Pressable>
+              </View>
+
+              <View style={[s.divider, { backgroundColor: colors.border }]} />
+            </>
+          ) : null}
+
+          <Text style={[s.h2, { color: colors.text }]}>Appearance</Text>
+          {/* Theme: System (follow the phone's light/dark setting), Light, or Dark. Lived on the
+              Settings screen beside Edit Profile until 2026-11-26. */}
+          <View style={[s.themeRow, { backgroundColor: colors.inputBg, borderColor: colors.border }]} accessibilityRole="radiogroup">
+            {THEME_OPTIONS.map((o) => {
+              const on = pref === o.key;
+              return (
+                <Pressable
+                  key={o.key}
+                  onPress={() => { selection(); setPref(o.key); }}
+                  style={[s.themeSeg, on && { backgroundColor: colors.primary }]}
+                  accessibilityRole="radio"
+                  accessibilityState={{ selected: on }}
+                  accessibilityLabel={`${o.label} theme`}
+                >
+                  <Ionicons name={o.icon} size={16} color={on ? "#FFFFFF" : colors.subtle} />
+                  <Text style={[s.themeSegTxt, { color: on ? "#FFFFFF" : colors.text }]}>{o.label}</Text>
+                </Pressable>
+              );
+            })}
           </View>
 
           <View style={[s.divider, { backgroundColor: colors.border }]} />
@@ -296,6 +380,9 @@ const s = StyleSheet.create({
   rowSub: { fontSize: 14 },
   link: { fontSize: 16, fontWeight: "700" },
   divider: { height: 1, marginVertical: 20 },
+  themeRow: { flexDirection: "row", borderRadius: 12, borderWidth: 1, padding: 4, gap: 4, marginTop: 10 },
+  themeSeg: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, paddingVertical: 10, borderRadius: 9 },
+  themeSegTxt: { fontSize: 15, fontWeight: "700" },
   button: { padding: 14, borderRadius: 12, alignItems: "center" },
   buttonText: { color: "#fff", fontSize: 16, fontWeight: "800" },
   unblockRow: { flexDirection: "row", alignItems: "center", gap: 10, marginTop: 10 },
@@ -316,3 +403,9 @@ const s = StyleSheet.create({
   },
   unblockMsg: { marginTop: 8, fontSize: 14, fontWeight: "600" },
 });
+
+const THEME_OPTIONS: { key: ThemePref; label: string; icon: React.ComponentProps<typeof Ionicons>["name"] }[] = [
+  { key: "system", label: "System", icon: "phone-portrait-outline" },
+  { key: "light", label: "Light", icon: "sunny-outline" },
+  { key: "dark", label: "Dark", icon: "moon-outline" },
+];

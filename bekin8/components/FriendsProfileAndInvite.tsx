@@ -27,6 +27,8 @@ type Props = {
 
   inviteCode?: string | null;
   onShareInvite?: () => void;
+  /** Opens the group-text sheet (phones only). */
+  onTextGroup?: () => void;
 
   message: MessageState;
 };
@@ -46,6 +48,7 @@ export default function FriendsProfileAndInvite({
   busySend,
   inviteCode,
   onShareInvite,
+  onTextGroup,
   message,
 }: Props) {
   const { colors } = useTheme();
@@ -147,7 +150,7 @@ export default function FriendsProfileAndInvite({
           <View collapsable={false} style={[styles.cardInner, { marginTop: 14 }]}>
             <Text style={[styles.label, { color: colors.text }]}>Invite friends</Text>
             <Text style={[styles.subtle, { color: colors.subtle, marginBottom: 8 }]}>
-Share your friend link. When someone taps it, you’re instantly connected, even if they’re new to BeKin.
+Share your friend link. If your friend joins BeKin with it, you are automatically connected as friends.
             </Text>
             {/* Share button + a small QR tile (the SAME link, drawn as a code for in-person adds:
                 a friend points their camera at it and the universal link does the rest). QR stays
@@ -172,6 +175,17 @@ Share your friend link. When someone taps it, you’re instantly connected, even
                 </Pressable>
               ) : null}
             </View>
+            {/* A whole friend group at once: one group text with the link (GroupTextSheet). */}
+            {onTextGroup ? (
+              <Pressable
+                disabled={!inviteCode}
+                onPress={() => { tap(); onTextGroup(); }}
+                style={({ pressed }) => [styles.textGroupBtn, { borderColor: colors.border, opacity: inviteCode ? 1 : 0.5 }, pressed && { opacity: 0.8 }]}
+                accessibilityRole="button"
+              >
+                <Text style={[styles.textGroupTxt, { color: colors.primary }]}>Text it to a group</Text>
+              </Pressable>
+            ) : null}
           </View>
         ) : (
           <View collapsable={false} style={[styles.cardInner, { marginTop: 14 }]}>
@@ -185,7 +199,7 @@ Share your friend link. When someone taps it, you’re instantly connected, even
 
       {/* Add Friend */}
       <View style={[styles.cardInner, { marginTop: 14 }]}>
-        <Text style={[styles.label, { color: colors.text }]}>Send a Friend Request (by username)</Text>
+        <Text style={[styles.label, { color: colors.text }]}>Add by username or friend link</Text>
         {!hasProfileUsername && (
           <Text style={[styles.subtle, { marginBottom: 8, color: colors.subtle }]}>You need a username first.</Text>
         )}
@@ -193,7 +207,7 @@ Share your friend link. When someone taps it, you’re instantly connected, even
           <TextInput
             value={nameInput}
             onChangeText={onChangeName}
-            placeholder="friend_username"
+            placeholder="username, or paste a link"
             placeholderTextColor={colors.subtle}
             autoCapitalize="none"
             style={[styles.input, { borderColor: colors.border, backgroundColor: colors.inputBg, color: colors.text }, !hasProfileUsername && { backgroundColor: colors.skeleton }]}
@@ -298,6 +312,8 @@ const styles = StyleSheet.create({
   },
   btnText: { color: "#fff", fontWeight: "800" },
   message: { marginTop: 10, fontWeight: "600" },
+  textGroupBtn: { marginTop: 8, borderWidth: 1, borderRadius: 10, paddingVertical: 10, alignItems: 'center' },
+  textGroupTxt: { fontWeight: '700', fontSize: 15 },
   // Small QR tile beside the Share button. Always white: QR contrast is non-negotiable.
   qrTile: {
     backgroundColor: "#FFFFFF",

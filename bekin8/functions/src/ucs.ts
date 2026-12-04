@@ -13,7 +13,8 @@
 //   * Once they have posted under it, picking another is held as `pending` and becomes a brand-new
 //     UCS account (gen + 1) the next time they write a complaint. Complaints already posted keep
 //     the old name; on UCS the two can't be tied together.
-//   * ONE new name a day: after a switch, no other switch for 24 hours.
+//   * NO limit on name changes (Brian, 2026-11-25, after trying limits): free changes keep people
+//     from being identifiable to the companies they criticize; the model's filtering handles spam.
 //   * Nothing is lost on BeKin: users/{uid}/complaints is keyed by the BeKin account, so their
 //     profile lists every complaint under every name they have used.
 //   * An account UCS suspended can't write or switch (no shedding a ban).
@@ -22,6 +23,7 @@
 //   ucsName({options?, choose?})  their complaint name; options: a dozen to shuffle; choose: pick one.
 //   ucsAnalyze({text, notSure})   the UCS model reads it. Nothing is public yet.
 //   ucsSubmit({draftId, ...})     the author saw the result and confirms: it goes on the record.
+//   ucsDelete({submissionId})     the author deletes one: off UCS, and its BeKin post and record go too.
 //
 // What comes back from submit is kept in users/{uid}/complaints/{submissionId} (owner-only): the
 // UCS id and link live THERE and never on the Posts doc, because the UCS page shows the author's
@@ -141,8 +143,15 @@ export const ucsAnalyze = onCall({ enforceAppCheck: true, secrets: [UCS_PARTNER_
 export const ucsName = onCall({ enforceAppCheck: true, secrets: [UCS_PARTNER_KEY], timeoutSeconds: 60 }, async (req) => {
   const uid = req.auth?.uid;
   if (!uid) throw new HttpsError('unauthenticated', 'Sign in required.');
-  const id = await identity(uid);
   const ref = db.doc(`UcsIdentity/${uid}`);
+  // Peek: the name of someone who already has one, and nothing else. Advanced Settings asks this
+  // way, so opening that screen does not sign every user up to the complaint system.
+  if (req.data?.peek === true) {
+    const cur = await ref.get();
+    const name = cur.get('pending') ?? cur.get('name');
+    return { name: typeof name === 'string' && name ? name : null };
+  }
+  const id = await identity(uid);
 
   if (req.data?.options === true) {
     const out = await callAs(uid, id, { action: 'names' });
@@ -160,9 +169,6 @@ export const ucsName = onCall({ enforceAppCheck: true, secrets: [UCS_PARTNER_KEY
       const name = String(out?.displayName ?? choose);
       await ref.set({ gen: id.gen, name, pending: null }, { merge: true });
       return { name };
-    }
-    if (Date.now() - id.switchedAt < DAY) {
-      throw new HttpsError('resource-exhausted', 'You can post under one new name a day. Pick another tomorrow.');
     }
     // UCS checks the name is one of its own when the new account is made (ucsAnalyze); keep junk out now.
     if (!/^[A-Z][a-z]+ [A-Z][a-z]+$/.test(choose)) throw new HttpsError('invalid-argument', 'Pick one of the names offered.');
@@ -201,6 +207,8 @@ export const ucsSubmit = onCall({ enforceAppCheck: true, secrets: [UCS_PARTNER_K
       authorName: typeof out.authorName === 'string' ? out.authorName : null,
       joined: Array.isArray(out.matchedPointIds) ? out.matchedPointIds.length : 0,
       added: Array.isArray(out.addedPointIds) ? out.addedPointIds.length : 0,
+      // Which of their names it went up under: needed to delete it later (ucsDelete).
+      gen: id.gen,
       visibility: ['feed', 'profile', 'hidden'].includes(d.visibility) ? d.visibility : 'feed',
       createdAt: FieldValue.serverTimestamp(),
     });
@@ -213,3 +221,55 @@ export const ucsSubmit = onCall({ enforceAppCheck: true, secrets: [UCS_PARTNER_K
     added: Array.isArray(out?.addedPointIds) ? out.addedPointIds.length : 0,
   };
 });
+
+export const ucsDelete = onCall({ enforceAppCheck: true, secrets: [UCS_PARTNER_KEY], timeoutSeconds: 120 }, async (req) => {
+  const uid = req.auth?.uid;
+  if (!uid) throw new HttpsError('unauthenticated', 'Sign in required.');
+  const submissionId = typeof req.data?.submissionId === 'string' && /^[\w-]{1,128}$/.test(req.data.submissionId) ? req.data.submissionId : '';
+  if (!submissionId) throw new HttpsError('invalid-argument', 'submissionId required.');
+  const ref = db.doc(`users/${uid}/complaints/${submissionId}`);
+  const mine = await ref.get();
+  if (!mine.exists) throw new HttpsError('not-found', 'That complaint is gone.');
+  const id = await identity(uid);
+  const gen = Number.isInteger(mine.get('gen')) ? (mine.get('gen') as number) : id.gen;
+  // Not callAs: someone UCS suspended can still take their own words down.
+  await callUcs({ action: 'withdraw', uid: ucsUid(uid, gen), submissionId });
+  const postId = mine.get('postId');
+  if (typeof postId === 'string' && postId) {
+    const post = db.doc(`Posts/${postId}`);
+    const snap = await post.get();
+    if (snap.exists && snap.get('author') === uid && snap.get('complaint') === true) await db.recursiveDelete(post);
+  }
+  await ref.delete();
+  return { deleted: true, postId: typeof postId === 'string' ? postId : null };
+});
+
+/** Secrets a function needs before it may call {@link eraseUcsFootprint}. */
+export const UCS_SECRETS = [UCS_PARTNER_KEY];
+
+/**
+ * Account deletion: take every complaint this person filed off the Universal Complaint System and
+ * drop the link between their BeKin account and their anonymous name. Best effort per complaint
+ * (a complaint already gone counts as done); returns how many could not be withdrawn.
+ */
+export async function eraseUcsFootprint(uid: string): Promise<{ withdrawn: number; failed: number }> {
+  const mine = await db.collection(`users/${uid}/complaints`).get();
+  const idRef = db.doc(`UcsIdentity/${uid}`);
+  const idSnap = await idRef.get();
+  const fallbackGen = Number.isInteger(idSnap.get('gen')) ? (idSnap.get('gen') as number) : 0;
+  let withdrawn = 0;
+  let failed = 0;
+  for (const d of mine.docs) {
+    const gen = Number.isInteger(d.get('gen')) ? (d.get('gen') as number) : fallbackGen;
+    try {
+      await callUcs({ action: 'withdraw', uid: ucsUid(uid, gen), submissionId: d.id });
+      await d.ref.delete();
+      withdrawn += 1;
+    } catch (err) {
+      failed += 1;
+      logger.warn('eraseUcsFootprint: withdraw failed', { uid, submissionId: d.id, err });
+    }
+  }
+  if (failed === 0) await idRef.delete();
+  return { withdrawn, failed };
+}

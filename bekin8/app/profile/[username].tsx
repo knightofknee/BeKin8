@@ -21,6 +21,7 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTourTarget } from '../../providers/TourProvider';
 import { auth, db } from '../../firebase.config';
+import { ucsDelete } from '../../lib/ucs/api';
 import {
   collection,
   doc,
@@ -36,13 +37,17 @@ import {
   QueryDocumentSnapshot,
   onSnapshot,
   getDoc,
+  serverTimestamp,
 } from 'firebase/firestore';
 import PostComments from '../../components/PostComments';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import LinkifiedText from '../../components/LinkifiedText';
 import { useTheme } from '../../providers/ThemeProvider';
 import { useOnline } from '../../providers/NetworkProvider';
+import { useAuth } from '../../providers/AuthProvider';
 import { tap, press, warning, selection } from '../../utils/haptics';
+import { shareProfileLink } from '../../lib/outsideLinks';
+import { followerLabel } from '../../lib/publicSearch';
 
 const PAGE_SIZE = 15;
 
@@ -169,6 +174,18 @@ export default function ProfileScreen() {
   const [bioDraft, setBioDraft] = useState('');
   const [authorCommentsEnabled, setAuthorCommentsEnabled] = useState(false);
   const [notFound, setNotFound] = useState(false);
+  // ── Public profiles and following ──
+  // viaPublic: this profile is outside my audience (not a friend) and was found because it is
+  // public, so its posts are read with the public query. inTheirCircle: I am already a friend or
+  // friend-of-friend, so there is nothing to follow.
+  const { profile: myProfile } = useAuth();
+  const viaPublicRef = useRef(false);
+  const [targetPublic, setTargetPublic] = useState(false);
+  // Server-kept (functions/src/search.ts); shown on public profiles only. null = not known yet.
+  const [followerCount, setFollowerCount] = useState<number | null>(null);
+  const [inTheirCircle, setInTheirCircle] = useState(true);
+  const [following, setFollowing] = useState<boolean | null>(null);
+  const [followBusy, setFollowBusy] = useState(false);
   const [posts, setPosts] = useState<Post[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -253,17 +270,35 @@ export default function ProfileScreen() {
   useEffect(() => {
     if (!username) return;
     const lower = String(username).toLowerCase();
-    getDocs(
-      // Same rules-are-not-filters constraint: the Profiles read rule is audience-based, so a
-      // lookup by username alone would be denied outright. With the audience filter, a profile
-      // outside my audience simply returns nothing, which renders as "not found".
-      query(
-        collection(db, 'Profiles'),
-        where('audienceUids', 'array-contains', auth.currentUser?.uid ?? '__none__'),
-        where('usernameLower', '==', lower),
-        limit(1)
-      )
-    ).then((snap) => {
+    const myUid = auth.currentUser?.uid ?? '__none__';
+    // Same rules-are-not-filters constraint: the Profiles read rule is audience-based, so a
+    // lookup by username alone would be denied outright. With the audience filter, a profile
+    // outside my audience simply returns nothing.
+    const inAudience = query(
+      collection(db, 'Profiles'),
+      where('audienceUids', 'array-contains', myUid),
+      where('usernameLower', '==', lower),
+      limit(1)
+    );
+    // A stranger's profile is still readable when they made it public; this filter proves that.
+    const asPublic = query(
+      collection(db, 'Profiles'),
+      where('publicProfile', '==', true),
+      where('usernameLower', '==', lower),
+      limit(1)
+    );
+    viaPublicRef.current = false;
+    getDocs(inAudience).then(async (first) => {
+      if (!first.empty) return first;
+      const pub = await getDocs(asPublic);
+      if (pub.empty) return pub;
+      // Someone who blocked me stays "not found" even though their profile is public. (The block
+      // doc is readable by the blocked person by id.)
+      const blockedMe = await getDoc(doc(db, 'users', pub.docs[0].id, 'blocks', myUid)).then((b) => b.exists()).catch(() => false);
+      if (blockedMe) return first;
+      viaPublicRef.current = true;
+      return pub;
+    }).then((snap) => {
       if (snap.empty) {
         setNotFound(true);
         setLoading(false);
@@ -279,6 +314,9 @@ export default function ProfileScreen() {
       setProfileColor(data.profileColor || data.avatarColor || '#2F6FED');
       setBio(data.bio || '');
       setAuthorCommentsEnabled(data.commentsEnabled === true);
+      setTargetPublic(data.publicProfile === true);
+      setFollowerCount(typeof data.followerCount === 'number' ? data.followerCount : null);
+      setInTheirCircle(Array.isArray(data.audienceUids) && data.audienceUids.includes(myUid));
     }).catch((err: any) => {
       // Profiles are audience-scoped, so a profile outside my audience (not a friend, and not a
       // mutually-opted-in friend-of-friend) comes back permission-denied. Surface that as plain
@@ -348,9 +386,12 @@ export default function ProfileScreen() {
   ): Promise<Post[]> => {
     // audienceUids array-contains is required for the query to be permitted at all (rules are not
     // filters), and it is also what makes a non-friend's profile show no posts rather than erroring.
+    // A public stranger's posts are read through the server-stamped `public` flag instead.
     const base = query(
       collection(db, 'Posts'),
-      where('audienceUids', 'array-contains', auth.currentUser?.uid ?? '__none__'),
+      viaPublicRef.current
+        ? where('public', '==', true)
+        : where('audienceUids', 'array-contains', auth.currentUser?.uid ?? '__none__'),
       where('author', '==', uid),
       orderBy('timestamp', 'desc'),
       limit(PAGE_SIZE),
@@ -364,22 +405,83 @@ export default function ProfileScreen() {
     return snap.docs.map((d) => toPost(d.id, d.data(), uid, commentsOn));
   }, [displayName]);
 
+  // "My profile only" posts (complaints kept out of friends' feeds). Friends are deliberately NOT
+  // in those posts' audienceUids (that is what keeps them out of every build's feed), so the
+  // query above never returns them for someone else's profile; they are listed under
+  // profileAudienceUids and read here, once. The author's own come back from the query above,
+  // and a public stranger's through the `public` flag.
+  const loadProfileOnly = useCallback(async (uid: string, commentsOn: boolean): Promise<Post[]> => {
+    const meUid = auth.currentUser?.uid;
+    if (!meUid || meUid === uid || viaPublicRef.current) return [];
+    try {
+      const snap = await getDocs(query(
+        collection(db, 'Posts'),
+        where('profileAudienceUids', 'array-contains', meUid),
+        where('author', '==', uid),
+        orderBy('timestamp', 'desc'),
+        limit(50),
+      ));
+      return snap.docs.map((d) => toPost(d.id, d.data(), uid, commentsOn));
+    } catch {
+      return []; // the profile still shows everything else
+    }
+  }, [displayName]);
+
+  const mergePosts = (lists: Post[][]): Post[] => {
+    const byId = new Map<string, Post>();
+    for (const list of lists) for (const p of list) if (!byId.has(p.id)) byId.set(p.id, p);
+    return Array.from(byId.values()).sort((a, b) => b._timestamp - a._timestamp);
+  };
+
   // Load first page once uid is resolved
   useEffect(() => {
     if (!resolvedUid) return;
     setLoading(true);
-    loadPage(resolvedUid, authorCommentsEnabled, null)
-      .then((fetched) => setPosts(fetched))
+    Promise.all([
+      loadPage(resolvedUid, authorCommentsEnabled, null),
+      loadProfileOnly(resolvedUid, authorCommentsEnabled),
+    ])
+      .then((lists) => setPosts(mergePosts(lists)))
       .catch(() => {})
       .finally(() => setLoading(false));
   }, [resolvedUid]);
+
+  // Following: only between two public profiles, and only for someone who is not already a friend.
+  const canFollow = !isOwnProfile && !!resolvedUid && targetPublic && !inTheirCircle && myProfile?.publicProfile === true;
+  useEffect(() => {
+    if (!canFollow || !me || !resolvedUid) { setFollowing(null); return; }
+    let live = true;
+    getDoc(doc(db, 'Follows', `${me.uid}_${resolvedUid}`))
+      .then((snap) => { if (live) setFollowing(snap.exists()); })
+      .catch(() => { if (live) setFollowing(false); });
+    return () => { live = false; };
+  }, [canFollow, me?.uid, resolvedUid]);
+  const toggleFollow = async () => {
+    if (!me || !resolvedUid || following === null || followBusy) return;
+    selection();
+    const next = !following;
+    const ref = doc(db, 'Follows', `${me.uid}_${resolvedUid}`);
+    setFollowBusy(true);
+    setFollowing(next);
+    try {
+      if (next) await setDoc(ref, { followerUid: me.uid, followeeUid: resolvedUid, createdAt: serverTimestamp() });
+      else await deleteDoc(ref);
+      // The server recounts; this just keeps the number on screen in step with the button.
+      setFollowerCount((c) => (c === null ? c : Math.max(0, c + (next ? 1 : -1))));
+    } catch (e: any) {
+      setFollowing(!next);
+      Alert.alert(next ? "Couldn't follow" : "Couldn't unfollow", e?.code === 'permission-denied' ? 'This profile is not open to follows right now.' : 'Try again in a moment.');
+    } finally {
+      setFollowBusy(false);
+    }
+  };
 
   const loadMore = async () => {
     if (loadingMore || !hasMore || !lastDoc || !resolvedUid) return;
     setLoadingMore(true);
     try {
       const fetched = await loadPage(resolvedUid, authorCommentsEnabled, lastDoc);
-      setPosts((prev) => [...prev, ...fetched]);
+      setPosts((prev) => mergePosts([prev, fetched]));
     } catch {} finally {
       setLoadingMore(false);
     }
@@ -486,6 +588,29 @@ export default function ProfileScreen() {
             if (c.postId && pinnedIds.includes(c.postId)) void savePins(pinnedIds.filter((x) => x !== c.postId));
           } catch (e: any) {
             Alert.alert('Error', e?.message ?? 'Could not hide it.');
+          }
+        },
+      },
+    ]);
+  };
+
+  /** Delete a complaint everywhere: off the Universal Complaint System, and off BeKin. */
+  const deleteComplaint = (c: ComplaintRow) => {
+    if (!me) return;
+    Alert.alert('Delete this complaint?', "It comes off the Universal Complaint System and off BeKin. This can't be undone.", [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete', style: 'destructive',
+        onPress: async () => {
+          warning();
+          try {
+            await ucsDelete(c.id);
+            if (c.postId) {
+              setPosts((prev) => prev.filter((x) => x.id !== c.postId));
+              if (pinnedIds.includes(c.postId)) void savePins(pinnedIds.filter((x) => x !== c.postId));
+            }
+          } catch (e: any) {
+            Alert.alert("Couldn't delete it", e?.message ?? 'Try again in a moment.');
           }
         },
       },
@@ -1045,6 +1170,31 @@ export default function ProfileScreen() {
         {!editingDisplayName && displayName && resolvedUsername && displayName !== resolvedUsername && (
           <Text style={[styles.heroUsername, { color: colors.subtle }]} numberOfLines={1} ellipsizeMode="tail">@{resolvedUsername}</Text>
         )}
+        {!editingDisplayName && targetPublic && followerLabel(followerCount) ? (
+          <Text style={[styles.heroUsername, { color: colors.subtle }]}>{followerLabel(followerCount)}</Text>
+        ) : null}
+
+        {/* Follow: public profiles only (both sides), and not for someone already a friend. Their
+            posts then show in my feed. */}
+        {canFollow && following !== null ? (
+          <Pressable
+            onPress={toggleFollow}
+            disabled={followBusy}
+            style={({ pressed }) => [
+              styles.followBtn,
+              following
+                ? { backgroundColor: colors.inputBg, borderColor: colors.border }
+                : { backgroundColor: colors.primary, borderColor: colors.primary },
+              pressed && { opacity: 0.85 },
+            ]}
+            accessibilityRole="button"
+            accessibilityLabel={following ? `Unfollow ${resolvedUsername}` : `Follow ${resolvedUsername}`}
+          >
+            {followBusy
+              ? <ActivityIndicator size="small" color={following ? colors.text : '#fff'} />
+              : <Text style={[styles.followTxt, { color: following ? colors.text : '#fff' }]}>{following ? 'Following' : 'Follow'}</Text>}
+          </Pressable>
+        ) : null}
 
         {/* Color picker, own profile only, shown on avatar tap */}
         {isOwnProfile && showColorPicker && (
@@ -1122,13 +1272,30 @@ export default function ProfileScreen() {
       <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]} edges={['top', 'left', 'right']}>
         {/* Header */}
         <View style={[styles.header, { borderBottomColor: colors.border, backgroundColor: colors.headerBg }]}>
-          <Pressable onPress={() => { tap(); router.back(); }} hitSlop={12} style={styles.backBtn}>
+          {/* A profile opened straight from a link has nothing behind it. */}
+          <Pressable onPress={() => { tap(); if (router.canGoBack()) router.back(); else router.replace('/home'); }} hitSlop={12} style={styles.backBtn}>
             <Text style={[styles.backArrow, { color: colors.primary }]}>&#8249;</Text>
           </Pressable>
           <Text style={[styles.headerTitle, { color: colors.text }]} numberOfLines={1}>
             {displayName || resolvedUsername || (loading ? '' : String(username))}
           </Text>
-          <View style={styles.backBtn} />
+          {/* Share: public profiles only. The link opens the profile's page on waldgrave.com. */}
+          {targetPublic && resolvedUsername && !notFound ? (
+            <Pressable
+              onPress={async () => {
+                tap();
+                if ((await shareProfileLink(resolvedUsername)) === 'copied') Alert.alert('Link copied');
+              }}
+              hitSlop={12}
+              style={styles.backBtn}
+              accessibilityRole="button"
+              accessibilityLabel="Share"
+            >
+              <MaterialCommunityIcons name="export-variant" size={22} color={colors.primary} />
+            </Pressable>
+          ) : (
+            <View style={styles.backBtn} />
+          )}
         </View>
 
         {loading ? (
@@ -1380,6 +1547,9 @@ export default function ProfileScreen() {
                 <Text style={[styles.menuText, { color: colors.text }]}>Open on the Universal Complaint System</Text>
               </Pressable>
             ) : null}
+            <Pressable style={styles.menuRow} onPress={() => { const c = complaintMenuFor; setComplaintMenuFor(null); if (c) deleteComplaint(c); }}>
+              <Text style={[styles.menuText, { color: colors.error }]}>Delete</Text>
+            </Pressable>
             <Pressable style={[styles.menuRow, { borderTopWidth: 1, borderTopColor: colors.border }]} onPress={() => { tap(); setComplaintMenuFor(null); }}>
               <Text style={[styles.menuText, { color: colors.subtle }]}>Cancel</Text>
             </Pressable>
@@ -1624,6 +1794,8 @@ const styles = StyleSheet.create({
     borderRadius: 10,
   },
   bioSaveTxt: { fontWeight: '700', color: '#fff' },
+  followBtn: { marginTop: 12, minWidth: 124, height: 38, paddingHorizontal: 18, borderRadius: 19, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+  followTxt: { fontSize: 15, fontWeight: '800' },
 
   // ── Sections ──
   section: {

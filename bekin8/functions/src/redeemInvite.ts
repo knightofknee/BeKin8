@@ -9,10 +9,12 @@
 // {uid, username} with no timestamp so the union dedupes correctly, keep the shapes identical).
 import { randomBytes } from 'node:crypto';
 import { getApps, getApp, initializeApp } from 'firebase-admin/app';
-import { getFirestore, FieldValue } from 'firebase-admin/firestore';
+import { getFirestore, FieldValue, Timestamp } from 'firebase-admin/firestore';
+import { getAuth } from 'firebase-admin/auth';
 import { onCall, HttpsError } from 'firebase-functions/v2/https';
 import { logger } from 'firebase-functions';
-import { sharedBeaconId } from './guestBeacon.js';
+import { sharedBeaconId, ownedShareRef, guestPublicId } from './guestBeacon.js';
+import { writeFriendNotice, type FriendNoticeKind } from './friendNotice.js';
 
 const app = getApps().length ? getApp() : initializeApp();
 const db = getFirestore(app);
@@ -140,6 +142,123 @@ export const ensureInviteCode = onCall({ enforceAppCheck: true }, async (req) =>
   throw new HttpsError('internal', 'Could not generate an invite code. Please try again.');
 });
 
+const GUEST_RE = /^[a-z0-9]{12,32}$/;
+
+/**
+ * Turn a web guest's "I'm in" on a beacon into the signed-in user's own RSVP. The guest id is the
+ * random string the invite page keeps in the browser; it reaches the app through the Play install
+ * referrer, the browser app's URL, or (iPhone) the visit record matched at first launch.
+ *   - the guest RSVP doc is replaced by a normal one for this user, keeping its place in line.
+ *     `carried` tells the chat push trigger not to announce the same person a second time.
+ *   - the name they typed on the page becomes their display name if they have none (an email
+ *     sign-up otherwise shows as a handle made from the address).
+ * The id that arrives here is the browser's SECRET one. Everything stored for a guest is keyed by
+ * its one-way hash (guestPublicId, see guestBeacon.ts), so an id read out of a beacon's chat or
+ * votes cannot be passed in here to take someone else's RSVP.
+ * Best effort: any failure leaves the guest RSVP as it was.
+ */
+async function carryGuestRsvp(beaconId: string, meUid: string, guestId: string): Promise<void> {
+  if (!GUEST_RE.test(guestId)) return;
+  const guestPid = guestPublicId(guestId);
+  try {
+    const col = db.collection('Beacons').doc(beaconId).collection('ChatMessages');
+    const guestRef = col.doc(`guest_${guestPid}_rsvp`);
+    const guestSnap = await guestRef.get();
+    if (!guestSnap.exists) return;
+    const g = guestSnap.data() as any;
+    const beacon = ((await db.collection('Beacons').doc(beaconId).get()).data() as any) ?? {};
+    if (beacon.ownerUid === meUid) return;
+
+    const profRef = db.collection('Profiles').doc(meUid);
+    const prof = ((await profRef.get()).data() as any) ?? {};
+    // The name they TYPED, not the numbered one a clash may have shown them as ("Rob2").
+    const typed = cleanName(((await db.collection('Beacons').doc(beaconId).collection('Guests').doc(guestPid).get()).data() as any)?.name);
+    const guestName = (typed || cleanName(g.actorName)).slice(0, 30);
+    if (guestName && !cleanName(prof.displayName)) {
+      await profRef.set({ displayName: guestName }, { merge: true });
+    }
+    const actorName = cleanName(prof.displayName) || guestName || cleanName(prof.username) || 'Someone';
+
+    const audience = new Set<string>(Array.isArray(beacon.audienceUids) ? beacon.audienceUids : []);
+    audience.add(meUid);
+    const batch = db.batch();
+    batch.set(col.doc(`${meUid}_rsvp`), {
+      type: 'system',
+      subtype: 'im-in',
+      carried: true,
+      actorUid: meUid,
+      actorName,
+      authorUid: meUid,
+      text: `${actorName} RSVP'd`,
+      audienceUids: Array.from(audience),
+      createdAt: g.createdAt instanceof Timestamp ? g.createdAt : FieldValue.serverTimestamp(),
+      ...(beacon.expiresAt instanceof Timestamp ? { expiresAt: beacon.expiresAt } : {}),
+    });
+    batch.delete(guestRef);
+    await batch.commit();
+    logger.info('redeemInvite: carried guest RSVP', { meUid, beaconId });
+  } catch (err) {
+    logger.warn('redeemInvite: guest RSVP carry failed', { meUid, beaconId, err });
+  }
+}
+
+/** An accepted friendship between two people, unless one has blocked the other. True if it is new. */
+async function befriend(a: string, b: string): Promise<boolean> {
+  if (!a || !b || a === b) return false;
+  const edgeRef = db.collection('FriendEdges').doc(edgeId(a, b));
+  const now = FieldValue.serverTimestamp();
+  return db.runTransaction(async (tx) => {
+    const edge = await tx.get(edgeRef);
+    if (edge.exists && (edge.data() as any)?.state === 'accepted') return false;
+    const [ab, ba, aP, bP] = await Promise.all([
+      tx.get(db.collection('users').doc(a).collection('blocks').doc(b)),
+      tx.get(db.collection('users').doc(b).collection('blocks').doc(a)),
+      tx.get(db.collection('Profiles').doc(a)),
+      tx.get(db.collection('Profiles').doc(b)),
+    ]);
+    if (ab.exists || ba.exists) return false;
+    const aName = cleanName((aP.data() as any)?.username);
+    const bName = cleanName((bP.data() as any)?.username);
+    tx.set(edgeRef, { uids: [a, b], state: 'accepted', via: 'group', createdAt: now, updatedAt: now }, { merge: true });
+    tx.set(db.collection('users').doc(a).collection('friends').doc(b), { uid: b, username: bName, status: 'accepted', acceptedAt: now, notify: true }, { merge: true });
+    tx.set(db.collection('users').doc(b).collection('friends').doc(a), { uid: a, username: aName, status: 'accepted', acceptedAt: now, notify: true }, { merge: true });
+    tx.set(db.collection('Friends').doc(a), { friends: FieldValue.arrayUnion({ uid: b, username: bName }) }, { merge: true });
+    tx.set(db.collection('Friends').doc(b), { friends: FieldValue.arrayUnion({ uid: a, username: aName }) }, { merge: true });
+    return true;
+  });
+}
+
+// How many people one group invite connects to each other. Past this, newcomers are still
+// connected to the sender, just not to the whole crowd.
+const GROUP_MAX = 30;
+
+/**
+ * GROUP INVITES (Brian, 2026-11-30): everyone who comes in through the same shared link (a
+ * beacon's share link, or a "Text a group" invite) is connected to EACH OTHER, not only to the
+ * sender. The link's token is the group; its doc keeps who has joined (memberUids, server-only).
+ * Blocks are honoured pair by pair. Best effort: a failure leaves the sender friendship intact.
+ */
+async function joinInviteGroup(token: string, inviterUid: string, meUid: string): Promise<void> {
+  try {
+    const ref = await ownedShareRef(token, inviterUid);
+    if (!ref) return;
+    const members: string[] = ((await ref.get()).data() as any)?.memberUids ?? [];
+    if (members.includes(meUid)) return;
+    const others = members.filter((u) => u && u !== meUid && u !== inviterUid).slice(0, GROUP_MAX);
+    for (const other of others) {
+      if (await befriend(meUid, other)) {
+        // Each hears about the other; the newcomer's own celebration covers the sender.
+        await writeFriendNotice(other, meUid, 'group');
+        await writeFriendNotice(meUid, other, 'group');
+      }
+    }
+    if (members.length < GROUP_MAX) await ref.update({ memberUids: FieldValue.arrayUnion(meUid) });
+    if (others.length) logger.info('redeemInvite: joined invite group', { meUid, inviterUid, connected: others.length });
+  } catch (err) {
+    logger.warn('redeemInvite: group join failed', { meUid, err });
+  }
+}
+
 /** Redeems an inviter's code into an instantly-accepted friendship with the caller. */
 export const redeemInvite = onCall({ enforceAppCheck: true }, async (req) => {
   const meUid = req.auth?.uid;
@@ -258,6 +377,13 @@ export const redeemInvite = onCall({ enforceAppCheck: true }, async (req) => {
     beaconId = null;
   }
 
+  // Came in through a group's link: connect them to the others who did too.
+  await joinInviteGroup(String(req.data?.beaconToken ?? ''), inviterUid, meUid);
+
+  // They said "I'm in" on the web page before installing: move that RSVP onto their account, so
+  // the owner sees one person (not a guest and a newcomer) and it survives as theirs.
+  if (beaconId) await carryGuestRsvp(beaconId, meUid, String(req.data?.guestId ?? ''));
+
   if (outcome.status === 'already') return { ok: true, already: true, inviterUid, beaconId };
 
   // Attribution (funnel): who brought this account in, written once. `via` is how the code got
@@ -278,6 +404,18 @@ export const redeemInvite = onCall({ enforceAppCheck: true }, async (req) => {
   } catch (err) {
     logger.warn('redeemInvite: attribution write failed', { meUid, err });
   }
+
+  // Tell the inviter their link worked (push + a celebration next time they open the app).
+  // "X joined BeKin" is only true of a new account: someone who was already here and tapped the
+  // link gets 'linked' ("X used your friend link") instead.
+  let noticeKind: FriendNoticeKind = 'joined';
+  try {
+    const createdMs = Date.parse((await getAuth(app).getUser(meUid)).metadata.creationTime);
+    if (Number.isFinite(createdMs) && Date.now() - createdMs > 24 * 60 * 60 * 1000) noticeKind = 'linked';
+  } catch (err) {
+    logger.warn('redeemInvite: account age lookup failed', { meUid, err });
+  }
+  await writeFriendNotice(inviterUid, meUid, noticeKind);
 
   logger.info('redeemInvite: friendship created', { meUid, inviterUid, code });
   return { ok: true, inviterUid, inviterUsername: outcome.inviterUsername, beaconId };

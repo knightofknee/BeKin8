@@ -26,11 +26,12 @@ import Animated, {
   withSequence,
   cancelAnimation,
   useReducedMotion,
+  Easing,
   type SharedValue,
 } from 'react-native-reanimated';
 import { loopNoise, makeSeed, type NoiseSeed } from '../../lib/beaconNoise';
 import { useGatedClock } from '../../lib/useGatedClock';
-import { fireEffect, rgb } from '../BeaconFireSkia';
+import { fireEffect, lookUniforms, rgb, type FlameLook } from '../BeaconFireSkia';
 import type { BeaconSkin } from '../../lib/beaconSkins';
 import {
   BEACONS_BG,
@@ -53,7 +54,23 @@ export const RELAY_FIRST_MS = 2250;
 export const RELAY_MIN_MS = 3000;
 export const RELAY_MAX_MS = 6000;
 export const ARRIVE_MS = 250; // first names longer than this get an ellipsis (the far piles are tiny)
-const BLOOM = 1.35; // envelope overshoot on kindle; opacity clamps at 1 so it reads as a bright pop
+// A new answer makes that person's pile swell a little as their name lands, then settle. Small on
+// purpose: the old 1.35 pop (also used on every kindle) read as the fire poofing into existence
+// too big and shrinking back.
+const FLARE = 1.12;
+// Each pile is its OWN fire (Brian, 2026-11-30: "too identical"): a different build, so a different
+// width, height, temper and way of catching. Same wind for all (they lean the same way, more or
+// less). One entry per chain site; must be at least as long as BEACONS_SITES.
+type SiteLook = FlameLook & { tall: number; kindleMs: number };
+const SITE_LOOKS: SiteLook[] = [
+  { width: 0.27, turb: 0.7, speed: 1.8, tip: 0.3, tongues: 0.2, tcount: 1, licks: 0, embers: 3, lean: 0.05, tall: 1.0, kindleMs: 900 },
+  { width: 0.33, turb: 0.95, speed: 2.3, tip: 0.24, tongues: 0.75, tcount: 3, licks: 0.4, embers: 4, lean: 0.09, tall: 0.84, kindleMs: 900 },
+  { width: 0.22, turb: 0.6, speed: 1.6, tip: 0.36, tongues: 0.1, tcount: 1, licks: 0.25, embers: 2, lean: 0.03, tall: 1.18, kindleMs: 1200 },
+  { width: 0.3, turb: 1.1, speed: 2.6, tip: 0.2, tongues: 0.6, tcount: 2, licks: 0.7, embers: 5, lean: 0.12, tall: 0.93, kindleMs: 750 },
+  { width: 0.25, turb: 0.8, speed: 2.0, tip: 0.42, tongues: 0.35, tcount: 2, licks: 0, embers: 2, lean: 0.06, tall: 1.08, kindleMs: 1050 },
+  { width: 0.35, turb: 0.9, speed: 2.2, tip: 0.26, tongues: 0.85, tcount: 4, licks: 0.3, embers: 3, lean: 0.1, tall: 0.8, kindleMs: 800 },
+  { width: 0.24, turb: 0.65, speed: 1.7, tip: 0.32, tongues: 0.3, tcount: 1, licks: 0.5, embers: 4, lean: 0.04, tall: 1.12, kindleMs: 1300 },
+];
 
 // Flicker seeds, one per chain site (incommensurate periods keep the fires from locking step).
 // Must be at least as long as BEACONS_SITES (extras are simply unused).
@@ -89,7 +106,6 @@ function fireSeat(site: BeaconSite, x: number, y: number, w: number, h: number) 
 // The chain burns THE SAME FIRE as your own pyre (BeaconFireSkia's shader, same colours and
 // shape), only smaller because it is farther away. Each fire is one small shader rect on a shared
 // canvas; env drives its height, so the relay's kindle and the flare on a new answer still read.
-const FLAME_WIDTH = 0.27; // same proportions as the main pyre (skin.flameShape.width)
 type ChainFlameProps = {
   env: SharedValue<number>;
   clock: SharedValue<number>;
@@ -100,8 +116,12 @@ type ChainFlameProps = {
   fh: number;
   offset: number;
   rally: boolean;
+  look: FlameLook;
+  /** Which side of the pile catches first (see BeaconFireSkia's u_catch). */
+  catchX: number;
 };
-function ChainFlame({ env, clock, skin, px, seat, fh, offset, rally }: ChainFlameProps) {
+function ChainFlame({ env, clock, skin, px, seat, fh, offset, rally, look, catchX }: ChainFlameProps) {
+  const lk = lookUniforms({ ...look, bloom: 0 });
   const c0 = rgb(skin.core[0]);
   const c1 = rgb(skin.mid[0]);
   const c2 = rgb(skin.outer[1]);
@@ -110,20 +130,21 @@ function ChainFlame({ env, clock, skin, px, seat, fh, offset, rally }: ChainFlam
     () => ({
       u_time: clock.value + offset,
       u_progress: env.value < 0 ? 0 : env.value,
+      // The same catch-and-spread as your own pyre, off the pile's own envelope; each pile catches on its own side.
+      u_spread: env.value < 0 ? 0 : env.value > 1 ? 1 : env.value,
+      u_catch: catchX,
       u_ignite: 0,
       u_shock: 0,
       u_intensity: rally ? 1.35 : 1.0,
       u_origin: [px, seat],
       u_scale: fh,
-      u_width: FLAME_WIDTH,
-      u_turb: skin.flameShape.turb,
-      u_speed: skin.flameShape.speed,
+      ...lk,
       u_col0: [c0[0], c0[1], c0[2]],
       u_col1: [c1[0], c1[1], c1[2]],
       u_col2: [c2[0], c2[1], c2[2]],
       u_glow: [gl[0], gl[1], gl[2]],
     }),
-    [px, seat, fh, offset, rally, skin.id]
+    [px, seat, fh, offset, rally, skin.id, look, catchX]
   );
   if (!fireEffect) return null;
   // Bounds: glow reaches ~fh to the sides and below, embers ~2.3 fh up (with the kindle overshoot).
@@ -297,9 +318,12 @@ export default function BeaconsScene({ skin, active, focused = true, anchorX, an
         // RELAY_MIN_MS..RELAY_MAX_MS after the one before.
         at += i === 0 ? RELAY_FIRST_MS : RELAY_MIN_MS + Math.random() * (RELAY_MAX_MS - RELAY_MIN_MS);
         e.value = 0;
+        // It grows to its size at this pile's own pace; it never pops bigger first.
+        const ms = SITE_LOOKS[i % SITE_LOOKS.length].kindleMs;
         e.value = withDelay(
           at,
-          withSequence(withTiming(BLOOM, { duration: 220 }), withTiming(1, { duration: 480 }))
+          // One continuous rise, like your own pyre (a small flame that paused before the real one read as two fires).
+          withTiming(1, { duration: ms, easing: Easing.out(Easing.cubic) })
         );
       });
       return;
@@ -311,7 +335,10 @@ export default function BeaconsScene({ skin, active, focused = true, anchorX, an
       cancelAnimation(e);
       e.value = withDelay(
         ARRIVE_MS,
-        withSequence(withTiming(BLOOM, { duration: 220 }), withTiming(1, { duration: 600 }))
+        withSequence(
+          withTiming(FLARE, { duration: 420, easing: Easing.out(Easing.quad) }),
+          withTiming(1, { duration: 900, easing: Easing.inOut(Easing.quad) })
+        )
       );
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -424,14 +451,16 @@ export default function BeaconsScene({ skin, active, focused = true, anchorX, an
           {sites.map((p) => (
             <ChainFlame
               key={`bcnS${p.i}`}
+              catchX={p.i % 2 === 0 ? 0.45 : -0.45}
               env={envs[p.i]}
               clock={clock}
               skin={skin}
               px={p.px}
               seat={p.seat}
-              fh={p.s * (p.rally ? 5.2 : 3.9)}
+              fh={p.s * (p.rally ? 5.2 : 3.9) * SITE_LOOKS[p.i % SITE_LOOKS.length].tall}
               offset={p.i * 7.3}
               rally={p.rally}
+              look={SITE_LOOKS[p.i % SITE_LOOKS.length]}
             />
           ))}
         </Canvas>

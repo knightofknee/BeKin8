@@ -56,3 +56,16 @@ export const smokeArt: PaintedArt = {
   top: 62, foot: 95,
   extra: {},
 };
+
+export const libraryArt: PaintedArt = {
+  bg: require('../../assets/images/skins/library/bg.webp'),
+  aspect: 0.6667,
+  sky: '#0A0E18', floor: '#03060B',
+  ledge: { u: 0.5, v: 0.8 },
+  zoom: 1.15,
+  sprite: require('../../assets/images/skins/library/lamp.webp'),
+  spriteLit: require('../../assets/images/skins/library/lamp-lit.webp'),
+  spriteAspect: 0.7543,
+  top: 8, foot: 95,
+  extra: {"lamp0": {"u": 0.227, "v": 0.5}, "lamp1": {"u": 0.298, "v": 0.498}, "lamp2": {"u": 0.394, "v": 0.516}, "lamp3": {"u": 0.6, "v": 0.516}, "lamp4": {"u": 0.722, "v": 0.498}, "lamp5": {"u": 0.769, "v": 0.499}, "lamp6": {"u": 0.828, "v": 0.5}},
+};

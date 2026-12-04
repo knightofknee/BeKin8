@@ -1,7 +1,7 @@
 // functions/src/funnel.ts
 // New-user funnel stamps on users/{uid}, written once each by the server so they can't be forged
 // or lost to a client that never came back:
-//   firstFriendAt          first accepted friendship (any path: link, request, Add Brian)
+//   firstFriendAt          first accepted friendship (link or request; NOT the Add-Brian edge)
 //   firstBeaconAt          first beacon ever lit
 //   firstBeaconReachedAt   first beacon whose push reached at least one friend (+ firstBeaconReach)
 //   invitedBy / invitedAt  who brought them in (redeemInvite.ts)

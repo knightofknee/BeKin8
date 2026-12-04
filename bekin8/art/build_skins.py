@@ -5,6 +5,7 @@
 #   Old Guard        castle-bg.png                 + castle-basket.png
 #   Campfire         campfire-bg.png               + campfire-logs.png
 #   Smoke Signal     smoke-bg.png                  + smoke-fire.png
+#   The Library      library-bg.png                + library-lamp.png / library-lamp-lit.png
 #
 #   python3 art/build_skins.py            build everything
 #   python3 art/build_skins.py --mock     also write phone-sized mock-ups to art/mock-<skin>.png
@@ -51,6 +52,21 @@ SKINS = {
         "night": (1.0, 1.0, 1.0), "fire_at": (0.5, 0.55), "fire_strength": 1.15,
         "extra": {},
     },
+    # The Library: the lamp's lit state is its own painting ("lit_sprite"), not a computed tint.
+    # extra = the shades of the lamps on the other tables, left to right; they switch on after ours.
+    "library": {
+        "dir": "library", "bg": "library-bg.png", "bg_out": "bg.webp",
+        "sprite": "library-lamp.png", "sprite_out": "lamp", "erode": 0,
+        "lit_sprite": "library-lamp-lit.png",
+        "ledge": (0.5, 0.800), "zoom": 1.15,
+        "box": (8, 95),
+        "night": (0.40, 0.47, 0.62), "fire_at": (0.5, 0.3), "fire_strength": 1.0,
+        "extra": {
+            "lamp0": (0.227, 0.500), "lamp1": (0.298, 0.498),
+            "lamp2": (0.394, 0.516), "lamp3": (0.600, 0.516),
+            "lamp4": (0.722, 0.498), "lamp5": (0.769, 0.499), "lamp6": (0.828, 0.500),
+        },
+    },
 }
 
 
@@ -81,10 +97,15 @@ def build_bg(cfg):
 
 def build_sprite(cfg):
     cut = load_cut(cfg["sprite"], cfg["erode"])
-    (cut,) = trim(cut)
-    dark = mul(cut, cfg["night"])
-    fx, fy = cfg["fire_at"]
-    lit = firelit(cut, dark, cut.width * fx, cut.height * fy, cut.width * 0.85, cfg["fire_strength"])
+    if cfg.get("lit_sprite"):
+        # a painted lit state: cropped with the unlit one's box so the two stay in register
+        cut, lit = trim(cut, load_cut(cfg["lit_sprite"], cfg["erode"]))
+        dark = mul(cut, cfg["night"])
+    else:
+        (cut,) = trim(cut)
+        dark = mul(cut, cfg["night"])
+        fx, fy = cfg["fire_at"]
+        lit = firelit(cut, dark, cut.width * fx, cut.height * fy, cut.width * 0.85, cfg["fire_strength"])
     size = (480, int(cut.height * 480 / cut.width))
     save(dark.resize(size, Image.LANCZOS), cfg["dir"], cfg["sprite_out"] + ".webp", 90)
     save(lit.resize(size, Image.LANCZOS), cfg["dir"], cfg["sprite_out"] + "-lit.webp", 90)

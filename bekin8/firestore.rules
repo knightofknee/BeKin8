@@ -96,12 +96,42 @@ service cloud.firestore {
         // The owner adds their own copy of what they wrote and where it shows (title, content,
         // postId, visibility). They may not forge the server's fields or invent a complaint.
         allow update: if request.auth != null && request.auth.uid == userId
-                      && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['url', 'authorName', 'joined', 'added', 'createdAt']);
+                      && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['url', 'authorName', 'joined', 'added', 'createdAt', 'gen']);
         allow create, delete: if false;
       }
       match /silencedPosts/{postId} {
         allow read, create, update, delete: if request.auth != null && request.auth.uid == userId;
       }
+      // "Your friend joined / accepted" notices (functions/src/friendNotice.ts writes them with the
+      // Admin SDK). The owner reads them to show the celebration and deletes them once shown.
+      match /friendNotices/{friendUid} {
+        allow read, delete: if request.auth != null && request.auth.uid == userId;
+        allow create, update: if false;
+      }
+
+      // The in-app activity list (functions/src/activity.ts writes it with the Admin SDK). The
+      // owner reads it, marks entries read, and can clear them; nobody can forge an entry.
+      match /activity/{activityId} {
+        allow read, delete: if request.auth != null && request.auth.uid == userId;
+        allow update: if request.auth != null && request.auth.uid == userId
+                      && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+        allow create: if false;
+      }
+    }
+
+    // -------- Beacon reminders (the bell in the beacon chat) --------
+    // "Remind me about this beacon at X". One doc per person per beacon, id = beaconId_uid, and
+    // only ever your own. A Cloud Function sends it when due and deletes it.
+    match /BeaconReminders/{reminderId} {
+      // resource == null: looking up a reminder you have not set must read as "none", not fail.
+      allow read: if request.auth != null && (resource == null || resource.data.uid == request.auth.uid);
+      allow delete: if request.auth != null && resource.data.uid == request.auth.uid;
+      allow create, update: if request.auth != null
+                            && request.resource.data.uid == request.auth.uid
+                            && request.resource.data.beaconId is string
+                            && reminderId == request.resource.data.beaconId + '_' + request.auth.uid
+                            && request.resource.data.dueAt is timestamp
+                            && request.resource.data.keys().hasOnly(['uid', 'beaconId', 'dueAt', 'label']);
     }
 
     // -------- Favorites --------
@@ -153,6 +183,14 @@ service cloud.firestore {
       allow update: if false;
     }
 
+    // -------- OwnerFanOuts: how many beacon notifications I have sent today --------
+    // Written only by the server (functions fanOutForBeacon). The owner may read their own so the
+    // app can show "1 of 2 used today" before a light.
+    match /OwnerFanOuts/{uid} {
+      allow read: if request.auth != null && request.auth.uid == uid;
+      allow write: if false;
+    }
+
     // -------- FriendRequests --------
     match /FriendRequests/{requestId} {
       function authed()        { return request.auth != null; }
@@ -160,8 +198,14 @@ service cloud.firestore {
       function receiver(d)     { return authed() && d.receiverUid == request.auth.uid; }
       function isParticipant(d){ return authed() && (sender(d) || receiver(d)); }
 
+      // The doc id IS the consent record FriendEdges reads (`{sender}_{receiver}`), so it must match
+      // the fields: otherwise X could create `V_X` naming themselves receiver, "accept" it, and
+      // become V's friend without V doing anything.
       allow create: if authed()
                     && request.resource.data.senderUid == request.auth.uid
+                    && request.resource.data.receiverUid is string
+                    && request.resource.data.receiverUid != request.auth.uid
+                    && requestId == request.auth.uid + '_' + request.resource.data.receiverUid
                     && request.resource.data.status == "pending";
       // Query-compatible (a where('receiverUid'|'senderUid','==', me) listener is provable against
       // this). A get-by-id existence check on a NON-existent request is denied by these rules, so the
@@ -169,7 +213,12 @@ service cloud.firestore {
       allow read: if authed()
                   && (resource.data.senderUid == request.auth.uid
                       || resource.data.receiverUid == request.auth.uid);
-      allow update: if authed() && (
+      // Who sent it and who it is for never change after create.
+      allow update: if authed()
+        && request.resource.data.senderUid == resource.data.senderUid
+        && request.resource.data.receiverUid == resource.data.receiverUid
+        && resource.data.senderUid != resource.data.receiverUid
+        && (
         (receiver(resource.data) && resource.data.status == "pending" &&
           (request.resource.data.status == "accepted" || request.resource.data.status == "rejected"))
         ||
@@ -209,7 +258,8 @@ service cloud.firestore {
       // naming the whole user base as its audience. Version-independent, enforced NOW.
       allow create: if authed()
                     && request.resource.data.ownerUid == request.auth.uid
-                    && !('audienceUids' in request.resource.data);
+                    && !('audienceUids' in request.resource.data)
+                    && !('rallyUids' in request.resource.data);
       allow update: if authed() && (
         // ownerUid is pinned so an edit cannot hand the beacon (and the audience it notifies)
         // to another user's uid. audienceUids is pinned via changedKeys (rather than an equality
@@ -217,7 +267,12 @@ service cloud.firestore {
         // the field is absent on both sides.
         (isOwner()
           && request.resource.data.ownerUid == resource.data.ownerUid
-          && !request.resource.data.diff(resource.data).changedKeys().hasAny(['audienceUids'])) ||
+          // "absent, or equal to what is stored": changedKeys alone ignores a key being ADDED.
+          // rallyUids is server-only too (the restamp merges it into the audience).
+          && (!('audienceUids' in request.resource.data)
+              || request.resource.data.audienceUids == resource.data.get('audienceUids', null))
+          && (!('rallyUids' in request.resource.data)
+              || request.resource.data.rallyUids == resource.data.get('rallyUids', null))) ||
         (
           isAllowed() &&
           request.resource.data.diff(resource.data).changedKeys().hasOnly(['inUids','updatedAt']) &&
@@ -381,13 +436,33 @@ service cloud.firestore {
         return !request.resource.data.diff(resource.data).changedKeys().hasAny(['audienceUids']);
       }
 
+      // SEARCH FIELDS: `followerCount` and `displayNameLower` are kept by the server
+      // (functions/src/search.ts). A client may not add or change them: a self-set follower count
+      // would be a lie on a public profile. Written as "absent, or equal to what is stored" (not
+      // changedKeys, which ignores a key being ADDED) so a client can never introduce one, while a
+      // write that happens to drop one still goes through and the server puts it back.
+      function serverFieldUntouched(field) {
+        return !(field in request.resource.data)
+               || request.resource.data[field] == resource.data.get(field, null);
+      }
+      function searchFieldsUntouchedOnUpdate() {
+        return serverFieldUntouched('followerCount') && serverFieldUntouched('displayNameLower');
+      }
+
       // TRANSITIONAL-AUDIENCE (Profiles): old builds resolve strangers by
       // where('usernameLower','==',x) and read arbitrary profiles by uid. Drop `|| request.auth
       // != null` at step 2 to enforce (the shipped app already uses the resolveUsername callable).
-      allow read: if profileVisible() || request.auth != null;
+      // PUBLIC PROFILES: `publicProfile` is the owner's own switch (Advanced Settings). A public
+      // profile is readable by any signed-in user; the profile screen's
+      // where('publicProfile','==',true) lookup proves this branch once the transitional clause goes.
+      allow read: if profileVisible() || request.auth != null
+                  || (request.auth != null && resource.data.get('publicProfile', false) == true);
       allow create: if isMe() && nameOkOnCreate()
-                    && !('audienceUids' in request.resource.data);
-      allow update: if isMe() && nameOkOnUpdate() && audienceUntouchedOnUpdate();
+                    && !('audienceUids' in request.resource.data)
+                    && !('followerCount' in request.resource.data)
+                    && !('displayNameLower' in request.resource.data);
+      allow update: if isMe() && nameOkOnUpdate() && audienceUntouchedOnUpdate()
+                    && searchFieldsUntouchedOnUpdate();
       allow delete: if isMe();
 
       match /lists/{listId} {
@@ -434,16 +509,33 @@ service cloud.firestore {
       function isAuthor() { return authed() && resource.data.author == request.auth.uid; }
       // Audience gate. author first, so a post is never invisible to its own author during the
       // window between the client create and the trigger that stamps audienceUids.
+      // profileAudienceUids: a "my profile only" post (feedHidden) keeps friends OUT of
+      // audienceUids, so no build's feed query returns it, and lists them here instead. Only the
+      // profile screen queries this field (functions/src/audience.ts postAudienceFields).
       function inAudience() {
         return authed()
                && (resource.data.author == request.auth.uid
                    || (resource.data.audienceUids is list
-                       && request.auth.uid in resource.data.audienceUids));
+                       && request.auth.uid in resource.data.audienceUids)
+                   || (resource.data.get('profileAudienceUids', []) is list
+                       && request.auth.uid in resource.data.get('profileAudienceUids', [])));
+      }
+
+      // topScore / searchTokens (server-only, see the create rule): "absent, or equal to what is
+      // stored". changedKeys alone would not do, because it ignores a key being ADDED, and these
+      // are absent on every post that is not public.
+      function searchFieldUntouched(field) {
+        return !(field in request.resource.data)
+               || request.resource.data[field] == resource.data.get(field, null);
       }
 
       // TRANSITIONAL-AUDIENCE (Posts): old builds page the feed with where('author','in',[...]),
       // which cannot prove inAudience(). Drop `|| authed()` at step 2 to enforce.
-      allow read: if inAudience() || authed();
+      // PUBLIC POSTS: `public` is stamped by the server (functions/src/audience.ts) on every post of
+      // an author whose profile is public. The Search tab's where('public','==',true) query proves
+      // this branch, so it keeps working when the transitional `|| authed()` is dropped.
+      allow read: if inAudience() || authed()
+                  || (authed() && resource.data.get('public', false) == true);
       // Pinning `author` to the caller is what makes attribution trustworthy. This was previously
       // unenforceable no matter what was written here: the catch-all's blanket
       // `allow create: if request.auth != null` ORed with this block and granted the write anyway,
@@ -460,7 +552,18 @@ service cloud.firestore {
       allow create: if authed()
                     && request.resource.data.author == request.auth.uid
                     && request.resource.data.timestampServer == request.time
-                    && !('audienceUids' in request.resource.data);
+                    && !('audienceUids' in request.resource.data)
+                    && !('profileAudienceUids' in request.resource.data)
+                    // Server-only too: `public` would let an author publish to everyone without a
+                    // public profile, and `commentCount` would let them top the "Most comments" sort.
+                    && !('public' in request.resource.data)
+                    && !('commentCount' in request.resource.data)
+                    // Server-only too (functions/src/search.ts): `topScore` is the Search tab's
+                    // "Top posts" ranking and `searchTokens` is what its text search matches, so an
+                    // author who could write them could pin a post to the top or make it match
+                    // words it does not contain.
+                    && !('topScore' in request.resource.data)
+                    && !('searchTokens' in request.resource.data);
       // Posts had NO update/delete rule of their own and leaned on the catch-all's author guard.
       // With the catch-all closed they need explicit ones. `author` is pinned on update so an edit
       // cannot reassign a post to somebody else.
@@ -468,7 +571,14 @@ service cloud.firestore {
       // not reached yet, where the field is absent on both sides.
       allow update: if isAuthor()
                     && request.resource.data.author == resource.data.author
-                    && !request.resource.data.diff(resource.data).changedKeys().hasAny(['audienceUids']);
+                    && !request.resource.data.diff(resource.data).changedKeys().hasAny(['audienceUids', 'profileAudienceUids', 'public', 'commentCount'])
+                    // changedKeys ignores a key being ADDED: these are absent until the server
+                    // stamps them, so an author could otherwise add a forged count or `public`.
+                    && searchFieldUntouched('profileAudienceUids')
+                    && searchFieldUntouched('public')
+                    && searchFieldUntouched('commentCount')
+                    && searchFieldUntouched('topScore')
+                    && searchFieldUntouched('searchTokens');
       allow delete: if isAuthor();
 
       match /comments/{commentId} {
@@ -484,10 +594,20 @@ service cloud.firestore {
         function postAudience() {
           return get(/databases/$(database)/documents/Posts/$(postId)).data.audienceUids;
         }
+        // A "my profile only" post lists its readers in profileAudienceUids instead (see above):
+        // they can still comment on it from the author's profile.
         function inPostAudience() {
           return authed()
                  && (get(/databases/$(database)/documents/Posts/$(postId)).data.author == request.auth.uid
-                     || request.auth.uid in postAudience());
+                     || request.auth.uid in postAudience()
+                     || request.auth.uid in get(/databases/$(database)/documents/Posts/$(postId)).data.get('profileAudienceUids', [])
+                     || followsPublicAuthor());
+        }
+        // A FOLLOWER of a public author may comment on their public posts. Followers are not in
+        // audienceUids (functions/src/audience.ts explains why), so the Follows doc is the proof.
+        function followsPublicAuthor() {
+          return get(/databases/$(database)/documents/Posts/$(postId)).data.get('public', false) == true
+                 && exists(/databases/$(database)/documents/Follows/$(request.auth.uid + '_' + get(/databases/$(database)/documents/Posts/$(postId)).data.author));
         }
         // TRANSITIONAL-AUDIENCE (comments): old builds read a post's comments with no audience
         // filter. Drop `|| authed()` at step 2 to enforce.
@@ -501,6 +621,44 @@ service cloud.firestore {
                       && request.resource.data.authorUid == resource.data.authorUid;
         allow delete: if commentAuthor();
       }
+    }
+
+    // -------- Follows (public profiles) --------
+    // Follows/{followerUid_followeeUid}. Following is only for public profiles, both ways: you turn
+    // your own profile public to follow, and you can only follow someone who is public. The server
+    // follower's feed reads these docs to ask for the followed people's public posts (app/feed.tsx),
+    // and the comment rule above checks them; a follow of someone who later goes private simply
+    // stops returning posts.
+    match /Follows/{followId} {
+      function authed() { return request.auth != null; }
+      function isPublic(uid) {
+        return get(/databases/$(database)/documents/Profiles/$(uid)).data.get('publicProfile', false) == true;
+      }
+      function blockedEitherWay(other) {
+        return exists(/databases/$(database)/documents/users/$(other)/blocks/$(request.auth.uid))
+               || exists(/databases/$(database)/documents/users/$(request.auth.uid)/blocks/$(other));
+      }
+      // resource == null: "am I following them?" is a get-by-id that must not error when the answer
+      // is no. Otherwise only the two people in the follow can see it.
+      allow read: if authed()
+                  && (resource == null
+                      || resource.data.followerUid == request.auth.uid
+                      || resource.data.followeeUid == request.auth.uid);
+      allow create: if authed()
+                    && request.resource.data.keys().hasOnly(['followerUid', 'followeeUid', 'createdAt'])
+                    && request.resource.data.followerUid == request.auth.uid
+                    && request.resource.data.followeeUid is string
+                    && request.resource.data.followeeUid != request.auth.uid
+                    && followId == request.auth.uid + '_' + request.resource.data.followeeUid
+                    && request.resource.data.createdAt == request.time
+                    && isPublic(request.auth.uid)
+                    && isPublic(request.resource.data.followeeUid)
+                    && !blockedEitherWay(request.resource.data.followeeUid);
+      // The follower unfollows; the followed person can remove a follower.
+      allow delete: if authed()
+                    && (resource.data.followerUid == request.auth.uid
+                        || resource.data.followeeUid == request.auth.uid);
+      allow update: if false;
     }
 
     // -------- Reports (UGC moderation) --------

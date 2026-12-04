@@ -10,6 +10,10 @@ export type UserProfile = {
   commentsEnabled: boolean;
   avatarColor?: string;
   inviteCode?: string;
+  /** Advanced Settings switch: posts are public, the Search tab shows, following is on. */
+  publicProfile?: boolean;
+  /** Settings switch "Show notifications count": the unread dot on the Home bell. On unless turned off. */
+  showNotifyCount?: boolean;
 };
 
 type AuthCtx = {
@@ -44,6 +48,8 @@ export const AuthProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
     commentsEnabled: data?.commentsEnabled === true,
     avatarColor:     typeof data?.avatarColor === "string" ? data.avatarColor : undefined,
     inviteCode:      typeof data?.inviteCode  === "string" ? data.inviteCode : undefined,
+    publicProfile:   data?.publicProfile === true,
+    showNotifyCount: data?.showNotifyCount !== false,
   });
 
   const refreshProfile = useCallback(async () => {

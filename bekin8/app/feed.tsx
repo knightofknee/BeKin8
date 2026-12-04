@@ -34,13 +34,17 @@ import {
   deleteDoc,
   updateDoc,
   serverTimestamp,
+  startAfter,
+  type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import { getFunctions, httpsCallable } from 'firebase/functions';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import BottomBar from '../components/BottomBar';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { sharePostLink } from '../lib/outsideLinks';
+import { CLAMP_LINES, commentLabel, isLong, shortWhen } from '../lib/postFormat';
 import { SCREEN_PAD } from '../components/ui/layout';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import PostComments from '../components/PostComments';
 import { useAuth } from '../providers/AuthProvider';
 import { useTheme } from '../providers/ThemeProvider';
@@ -67,6 +71,10 @@ interface Post {
   spice?: number;
   /** A complaint its author kept out of friends' feeds (it still shows on their profile). */
   feedHidden?: boolean;
+  /** Server-stamped: the author's profile is public, so this post has an outside link to share. */
+  isPublic?: boolean;
+  /** Live comments (server-kept). Shown in Search, which can sort on it. */
+  commentCount?: number;
   // cursor support, raw timestamp for pagination
   _timestamp: number;
 }
@@ -76,6 +84,21 @@ const prefKey = () => `feed_showMine:${auth.currentUser?.uid ?? 'anon'}`;
 // Author label + commentsEnabled cache, hoisted to module scope so a remount
 // (navigating away and back) reuses resolved Profiles instead of re-reading them.
 const moduleAuthorCache: Record<string, { label: string; username: string; commentsEnabled: boolean }> = {};
+
+// Search only: authors who have blocked ME (uid -> true/false). A public post is readable by anyone
+// public, so hiding a blocker's posts from the person they blocked has to happen here. The block
+// doc is readable by the blocked person by id (see the blocks rule).
+const moduleBlockedBy: Record<string, boolean> = {};
+async function resolveBlockedBy(uids: string[]): Promise<void> {
+  const me = auth.currentUser?.uid;
+  if (!me) return;
+  await Promise.allSettled(
+    uids.filter((u) => u && u !== me && moduleBlockedBy[u] === undefined).map(async (u) => {
+      try { moduleBlockedBy[u] = (await getDoc(doc(db, 'users', u, 'blocks', me))).exists(); }
+      catch { moduleBlockedBy[u] = false; }
+    })
+  );
+}
 
 // Firestore 'in' queries cap at 30 values (raised from 10 in June 2023 with OR-query GA),
 // chunk author uids into groups of 30. Fewer chunks => fewer parallel getDocs per feed page.
@@ -147,7 +170,29 @@ function toTimestamp(rawTs: any): number {
   return 0;
 }
 
+/** 'friends' is the Feed tab. 'public' is the Search tab: posts from public profiles, sortable. */
+type FeedMode = 'friends' | 'public';
+type PublicSort = 'new' | 'top' | 'old';
+const PUBLIC_SORTS: { key: PublicSort; label: string }[] = [
+  { key: 'new', label: 'Newest' },
+  { key: 'top', label: 'Most comments' },
+  { key: 'old', label: 'Oldest' },
+];
+
+import { useIsFocused } from '@react-navigation/native';
+import IntroCard, { FEED_PAGES } from '../components/tutorial/IntroCard';
+import { getSeen, setSeen } from '../lib/tutorialFlags';
+import { useTour } from '../providers/TourProvider';
+
 export default function Feed() {
+  return <FeedScreen mode="friends" />;
+}
+
+export function FeedScreen({ mode }: { mode: FeedMode }) {
+  const isPublic = mode === 'public';
+  const [sort, setSort] = useState<PublicSort>('new');
+  // Search pages with a document cursor (its sorts are not all on `timestamp`).
+  const publicCursor = useRef<QueryDocumentSnapshot | null>(null);
   const { colors: tc } = useTheme();
   const online = useOnline();
   const { profile } = useAuth();
@@ -156,6 +201,23 @@ export default function Feed() {
 
   const [posts, setPosts] = useState<Post[]>([]);
   const [loading, setLoading] = useState(true);
+  // Posts and complaints are explained HERE, the first time the Feed is opened, by a small card
+  // over the real feed (they used to be two steps of the welcome tour). Once, ever; never over a
+  // post someone was sent to, and never while the welcome tour is up.
+  const isFocused = useIsFocused();
+  const { isActive: tourActive } = useTour();
+  const [introOpen, setIntroOpen] = useState(false);
+  const introAsked = useRef(false);
+  useEffect(() => {
+    if (isPublic || loading || !isFocused || tourActive || introAsked.current) return;
+    if (params.postId || params.scrollToPostId) return;
+    introAsked.current = true;
+    // "post" = the old post tutorial was finished: those people have seen all of this.
+    Promise.all([getSeen('feed_intro'), getSeen('post')]).then(([seen, old]) => {
+      if (!seen && !old) setIntroOpen(true);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isPublic, loading, isFocused, tourActive]);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(true);
   const [showMine, setShowMine] = useState(false);
@@ -251,6 +313,7 @@ export default function Feed() {
   }, []);
 
   // ── build friend uid set (one-time, refreshed on friend changes) ────────────
+  const followeesRef = useRef<string[]>([]);
   const loadFriends = useCallback(async (): Promise<Set<string>> => {
     const me = auth.currentUser?.uid;
     if (!me) return new Set();
@@ -278,6 +341,16 @@ export default function Feed() {
     ]);
 
     friendUids.current = uids;
+
+    // Who I follow (public profiles): their public posts join the feed (see loadPage).
+    try {
+      const fs = await getDocs(query(collection(db, 'Follows'), where('followerUid', '==', me)));
+      followeesRef.current = Array.from(
+        new Set(fs.docs.map((d) => String((d.data() as any)?.followeeUid || '')).filter((u) => u && u !== me))
+      );
+    } catch {
+      followeesRef.current = [];
+    }
 
     // friends-of-friends: only when I opted in; the callable enforces mutual opt-in
     const fof = new Set<string>();
@@ -322,6 +395,75 @@ export default function Feed() {
     );
   }, []);
 
+  // One Posts doc -> one card's data.
+  const buildPost = useCallback((d: QueryDocumentSnapshot): Post => {
+    const data = d.data() as any;
+    const uid = String(data.author ?? '');
+    const author = authorCache.current[uid] ?? { label: 'Friend', username: '', commentsEnabled: false };
+    // The query orders + cursors on the numeric `timestamp` field, so _timestamp
+    // (used for sort AND the next cursor) MUST come from that same field or the
+    // '<=' boundary would skip/duplicate. timestampServer is only a display fallback
+    // for createdAt (authoritative wall-clock, immune to client skew).
+    const cursorTs = toTimestamp(data.timestamp ?? data.createdAt);
+    const displayTs = data.timestampServer ?? data.timestamp ?? data.createdAt;
+    return {
+      id: d.id,
+      authorUid: uid,
+      authorUsername: author.label,
+      authorUsernameSlug: author.username,
+      content: data.content ?? '',
+      title: data.title ?? '',
+      createdAt: toDate(displayTs),
+      url: data.url ?? data.link ?? data.href ?? undefined,
+      commentsEnabled: data.commentsEnabled !== false,
+      authorCommentsEnabled: author.commentsEnabled,
+      complaint: data.complaint === true,
+      spice: typeof data.spice === 'number' ? data.spice : undefined,
+      feedHidden: data.feedHidden === true,
+      isPublic: data.public === true,
+      commentCount: typeof data.commentCount === 'number' ? data.commentCount : undefined,
+      _timestamp: cursorTs,
+    };
+  }, []);
+
+  // ── Search: one page of public posts ────────────────────────────────────────
+  // `public` is stamped by the server on every post whose author has a public profile, and the
+  // equality filter is what proves the read rule.
+  const loadPublicPage = useCallback(async (
+    sortBy: PublicSort,
+    after: QueryDocumentSnapshot | null,
+    seenIds: Set<string>,
+  ): Promise<{ posts: Post[]; last: QueryDocumentSnapshot | null; exhausted: boolean }> => {
+    const order = sortBy === 'top'
+      ? [orderBy('commentCount', 'desc'), orderBy('timestamp', 'desc')]
+      : [orderBy('timestamp', sortBy === 'old' ? 'asc' : 'desc')];
+    const mine = auth.currentUser?.uid;
+    const page: Post[] = [];
+    let cursor = after;
+    let exhausted = false;
+    // Some of what comes back is not shown (a complaint kept off feeds, an author who blocked me),
+    // and a page made only of those would look like "nothing here" above a Load more button. So
+    // keep reading until there is something to show, the list ends, or a sane cap is hit.
+    for (let round = 0; round < 5 && page.length === 0 && !exhausted; round++) {
+      const snap = await getDocs(
+        query(
+          collection(db, 'Posts'),
+          where('public', '==', true),
+          ...order,
+          ...(cursor ? [startAfter(cursor)] : []),
+          limit(PAGE_SIZE)
+        )
+      );
+      exhausted = snap.docs.length < PAGE_SIZE;
+      cursor = snap.docs[snap.docs.length - 1] ?? cursor;
+      const fresh = snap.docs.map(buildPost).filter((p) => !seenIds.has(p.id));
+      fresh.forEach((p) => seenIds.add(p.id));
+      await resolveBlockedBy(Array.from(new Set(fresh.map((p) => p.authorUid))));
+      page.push(...fresh.filter((p) => !moduleBlockedBy[p.authorUid] && (!p.feedHidden || p.authorUid === mine)));
+    }
+    return { posts: page, last: cursor, exhausted };
+  }, [buildPost]);
+
   // ── load one page of posts ──────────────────────────────────────────────────
   // ONE query, scoped by audience: where('audienceUids','array-contains', me).
   //
@@ -343,47 +485,46 @@ export default function Feed() {
   ): Promise<{ posts: Post[]; nextCursor: number; exhausted: boolean }> => {
     if (!me) return { posts: [], nextCursor: 0, exhausted: true };
 
-    const snap = await getDocs(
-      query(
-        collection(db, 'Posts'),
-        where('audienceUids', 'array-contains', me),
-        orderBy('timestamp', 'desc'),
-        where('timestamp', '<=', olderThanOrEq),
-        limit(PAGE_SIZE)
-      )
-    );
+    // TWO SOURCES, read at the same cursor and merged newest-first:
+    //   1. friends (and friends-of-friends): posts whose audience list names me;
+    //   2. people I FOLLOW: their public posts, asked for by author (30 authors per query, the
+    //      'in' limit). Followers are deliberately not copied onto each post (see audience.ts).
+    // Each query returns its own newest PAGE_SIZE at or below the cursor, so after merging, the
+    // oldest post kept is a safe cursor for all of them: anything older is simply read next time.
+    const followees = followeesRef.current;
+    const followChunks: string[][] = [];
+    for (let i = 0; i < followees.length; i += 30) followChunks.push(followees.slice(i, i + 30));
+    const snaps = await Promise.all([
+      getDocs(
+        query(
+          collection(db, 'Posts'),
+          where('audienceUids', 'array-contains', me),
+          orderBy('timestamp', 'desc'),
+          where('timestamp', '<=', olderThanOrEq),
+          limit(PAGE_SIZE)
+        )
+      ),
+      ...followChunks.map((authors) =>
+        getDocs(
+          query(
+            collection(db, 'Posts'),
+            where('public', '==', true),
+            where('author', 'in', authors),
+            orderBy('timestamp', 'desc'),
+            where('timestamp', '<=', olderThanOrEq),
+            limit(PAGE_SIZE)
+          )
+        ).catch(() => null) // a followed-posts hiccup must not blank the friends feed
+      ),
+    ]);
+    const snap = snaps[0]!;
+    const followDocs = snaps.slice(1).flatMap((x) => (x ? x.docs : []));
 
-    const collected: Post[] = [];
-    {
-      const docs = snap.docs;
-      docs.forEach((d) => {
-        const data = d.data() as any;
-        const uid = String(data.author ?? '');
-        const author = authorCache.current[uid] ?? { label: 'Friend', username: '', commentsEnabled: false };
-        // The query orders + cursors on the numeric `timestamp` field, so _timestamp
-        // (used for sort AND the next cursor) MUST come from that same field or the
-        // '<=' boundary would skip/duplicate. timestampServer is only a display fallback
-        // for createdAt (authoritative wall-clock, immune to client skew).
-        const cursorTs = toTimestamp(data.timestamp ?? data.createdAt);
-        const displayTs = data.timestampServer ?? data.timestamp ?? data.createdAt;
-        collected.push({
-          id: d.id,
-          authorUid: uid,
-          authorUsername: author.label,
-          authorUsernameSlug: author.username,
-          content: data.content ?? '',
-          title: data.title ?? '',
-          createdAt: toDate(displayTs),
-          url: data.url ?? data.link ?? data.href ?? undefined,
-          commentsEnabled: data.commentsEnabled !== false,
-          authorCommentsEnabled: author.commentsEnabled,
-          complaint: data.complaint === true,
-          spice: typeof data.spice === 'number' ? data.spice : undefined,
-          feedHidden: data.feedHidden === true,
-          _timestamp: cursorTs,
-        });
-      });
-    }
+    const collected: Post[] = [
+      ...snap.docs.map(buildPost),
+      // A followed author's "my profile only" posts stay on their profile.
+      ...followDocs.filter((d) => (d.data() as any)?.feedHidden !== true).map(buildPost),
+    ];
 
     // De-dupe against posts already shown (across pages), then sort newest-first.
     const deduped = collected.filter((p) => !seenIds.has(p.id));
@@ -394,15 +535,18 @@ export default function Feed() {
     // Cursor: the oldest post shown this page. When every returned doc was already seen the slice is
     // empty, so fall back to the oldest doc the query actually returned; using olderThanOrEq there
     // would leave the cursor parked and page forever over the same rows.
-    const lastDoc = snap.docs.length ? (snap.docs[snap.docs.length - 1].data() as any) : null;
-    const oldestReturned = lastDoc ? toTimestamp(lastDoc.timestamp ?? lastDoc.createdAt) : olderThanOrEq;
+    const lasts = snaps
+      .map((x) => (x && x.docs.length ? (x.docs[x.docs.length - 1].data() as any) : null))
+      .filter(Boolean)
+      .map((d: any) => toTimestamp(d.timestamp ?? d.createdAt));
+    const oldestReturned = lasts.length ? Math.min(...lasts) : olderThanOrEq;
     const nextCursor = pageSlice.length ? pageSlice[pageSlice.length - 1]._timestamp : oldestReturned;
 
-    // A short page means the query hit the end of this reader's audience.
-    const exhausted = snap.docs.length < PAGE_SIZE;
+    // Every source came back short: the end of everything this reader can see.
+    const exhausted = snaps.every((x) => !x || x.docs.length < PAGE_SIZE);
 
     return { posts: pageSlice, nextCursor, exhausted };
-  }, []);
+  }, [buildPost]);
 
   // ── patch already-built posts with freshly resolved author labels ──────────
   // loadPage builds posts from whatever author cache exists; after resolving the
@@ -420,6 +564,14 @@ export default function Feed() {
     setLoading(true);
     try {
       seenIdsRef.current = new Set();
+      if (isPublic) {
+        const r = await loadPublicPage(sort, null, seenIdsRef.current);
+        await resolveAuthors(Array.from(new Set(r.posts.map((p) => p.authorUid).filter(Boolean))));
+        publicCursor.current = r.last;
+        setHasMore(!r.exhausted);
+        setPosts(applyAuthorLabels(r.posts));
+        return;
+      }
       // loadFriends still runs: it populates friendUids/fofUids, which the refresh listeners and
       // the "show mine" filter rely on. The PAGE query no longer needs the uid list, because the
       // audience now lives on the documents.
@@ -456,7 +608,7 @@ export default function Feed() {
     } finally {
       setLoading(false);
     }
-  }, [loadFriends, resolveAuthors, loadPage, applyAuthorLabels]);
+  }, [loadFriends, resolveAuthors, loadPage, applyAuthorLabels, isPublic, sort, loadPublicPage]);
   const initialLoadRef = useRef<(() => void) | null>(null);
   useEffect(() => { initialLoadRef.current = initialLoad; }, [initialLoad]);
 
@@ -468,6 +620,15 @@ export default function Feed() {
     if (loadingMore || refreshing || !hasMore || !oldestTs.current) return;
     setLoadingMore(true);
     try {
+      if (isPublic) {
+        const r = await loadPublicPage(sort, publicCursor.current, seenIdsRef.current);
+        await resolveAuthors(Array.from(new Set(r.posts.map((p) => p.authorUid).filter(Boolean))));
+        publicCursor.current = r.last;
+        if (r.exhausted) setHasMore(false);
+        // Appended in query order: Search is not always newest-first.
+        if (r.posts.length) setPosts((prev) => [...prev, ...applyAuthorLabels(r.posts)]);
+        return;
+      }
       const me = auth.currentUser?.uid ?? '';
       const prevCursor = oldestTs.current;
       const { posts: rawPage, nextCursor, exhausted } = await loadPage(me, prevCursor, seenIdsRef.current);
@@ -490,7 +651,7 @@ export default function Feed() {
     } finally {
       setLoadingMore(false);
     }
-  }, [loadingMore, refreshing, hasMore, loadPage, resolveAuthors, applyAuthorLabels]);
+  }, [loadingMore, refreshing, hasMore, loadPage, resolveAuthors, applyAuthorLabels, isPublic, sort, loadPublicPage]);
 
   // ── pull-to-refresh ──────────────────────────────────────────────────────────
   // Resets the cursor + hasMore and re-runs the initial load (mirrors the
@@ -547,6 +708,9 @@ export default function Feed() {
 
   // Effective "show mine" = the saved preference OR the transient post-creation latch.
   const effectiveShowMine = showMine || forceShowMine;
+  // Long posts opened in place with "Read more" (this visit only).
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const insets = useSafeAreaInsets();
 
   // ── filter ──────────────────────────────────────────────────────────────────
   // ── personal author filter (currently Brian-only, see canFilterAuthors) ─────
@@ -590,13 +754,19 @@ export default function Feed() {
 
   const displayedPosts = useMemo(() => {
     const me = auth.currentUser?.uid;
+    if (isPublic) {
+      // Search shows everyone's public posts, mine included. A complaint kept out of feeds stays
+      // out of here too (it is still on its author's profile).
+      const all = posts.filter((p) => !p.feedHidden);
+      return blockedUids.size ? all.filter((p) => !blockedUids.has(p.authorUid)) : all;
+    }
     let base = effectiveShowMine || !me ? posts : posts.filter((p) => p.authorUid !== me);
     // A complaint kept out of feeds is only ever in its own author's.
     base = base.filter((p) => !p.feedHidden || p.authorUid === me);
     if (blockedUids.size) base = base.filter((p) => !blockedUids.has(p.authorUid));
     if (canFilterAuthors && hiddenAuthors.size) base = base.filter((p) => !hiddenAuthors.has(p.authorUid));
     return base;
-  }, [posts, effectiveShowMine, blockedUids, canFilterAuthors, hiddenAuthors]);
+  }, [posts, effectiveShowMine, blockedUids, canFilterAuthors, hiddenAuthors, isPublic]);
 
   // ── deep link: post comment notification ────────────────────────────────────
   // Opens the comments modal for the target post, scrolls feed to it, and
@@ -650,6 +820,10 @@ export default function Feed() {
           url: d?.url ?? d?.link,
           commentsEnabled: d?.commentsEnabled,
           authorCommentsEnabled: cached?.commentsEnabled,
+          complaint: d?.complaint === true,
+          spice: typeof d?.spice === 'number' ? d.spice : undefined,
+          feedHidden: d?.feedHidden === true,
+          isPublic: d?.public === true,
           _timestamp: ts,
         });
         setTargetCommentId(cid);
@@ -705,6 +879,10 @@ export default function Feed() {
             url: d?.url ?? d?.link,
             commentsEnabled: d?.commentsEnabled,
             authorCommentsEnabled: cached?.commentsEnabled,
+            complaint: d?.complaint === true,
+            spice: typeof d?.spice === 'number' ? d.spice : undefined,
+            feedHidden: d?.feedHidden === true,
+          isPublic: d?.public === true,
             _timestamp: ts,
           };
           setForceShowMine(true);
@@ -842,16 +1020,20 @@ export default function Feed() {
   }, [editingPost, editTitle, editContent, editUrl]);
 
   // ── render ──────────────────────────────────────────────────────────────────
-  if (loading && !refreshing) {
+  // Not while a comment thread is open: the skeleton has no comments modal, so a background reload
+  // (the empty-feed retry, a friend change) used to close the thread and lose what was being typed.
+  if (loading && !refreshing && !selectedPost) {
     return (
       <>
         <SafeAreaView style={{ flex: 1, backgroundColor: tc.bg }} edges={['top', 'left', 'right']}>
           <View style={[styles.list, { flex: 1, backgroundColor: tc.bg }]}>
             <View style={[styles.headerCol, { backgroundColor: tc.card, borderBottomColor: tc.border }]}>
-              <Text style={[styles.headerTitle, { color: tc.text }]}>Feed</Text>
-              <View style={[styles.toggleBtn, { backgroundColor: tc.primary, opacity: 0.4 }]}>
-                <Text style={styles.toggleBtnText}>Show my posts</Text>
-              </View>
+              <Text style={[styles.headerTitle, !isPublic && styles.headerTitleInRow, { color: tc.text }]}>{isPublic ? 'Search' : 'Feed'}</Text>
+              {isPublic ? (
+                <View style={[styles.toggleBtn, { backgroundColor: tc.primary, opacity: 0.4 }]}>
+                  <Text style={styles.toggleBtnText}>{PUBLIC_SORTS.find((o) => o.key === sort)?.label}</Text>
+                </View>
+              ) : null}
             </View>
             <SkeletonCard cardBg={tc.card} cardBorder={tc.border} shimmer={tc.skeleton} />
             <SkeletonCard cardBg={tc.card} cardBorder={tc.border} shimmer={tc.skeleton} />
@@ -865,6 +1047,12 @@ export default function Feed() {
 
   return (
     <>
+      <IntroCard
+        visible={introOpen}
+        pages={FEED_PAGES}
+        firstRun
+        onClose={() => { setIntroOpen(false); void setSeen('feed_intro'); }}
+      />
       <SafeAreaView style={{ flex: 1, backgroundColor: tc.bg }} edges={['top', 'left', 'right']}>
         <FlatList
           ref={listRef}
@@ -883,53 +1071,95 @@ export default function Feed() {
               listRef.current?.scrollToIndex({ index: info.index, animated: true, viewPosition: 0.3 });
             }, 100);
           }}
-          ListHeaderComponent={
+          ListHeaderComponent={isPublic ? (
             <View style={[styles.headerCol, { backgroundColor: tc.card, borderBottomColor: tc.border }]}>
-              <Text style={[styles.headerTitle, { color: tc.text }]}>Feed</Text>
-              <View style={styles.headerBtnRow}>
-                {/* Writing a post starts here (it used to be its own tab). */}
-                <Pressable
-                  onPress={() => { tap(); router.navigate('/create-post'); }}
-                  style={({ pressed }) => [styles.toggleBtn, styles.newPostBtn, pressed && { opacity: 0.85 }]}
-                  accessibilityRole="button"
-                  accessibilityLabel="Write a new post"
-                >
-                  <Ionicons name="create-outline" size={15} color="#fff" />
-                  <Text style={styles.toggleBtnText}>New post</Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => {
-                    tap();
-                    // Toggle the DISPLAYED state. Hiding also clears the transient latch so a post
-                    // just created can be hidden; the saved preference tracks the user's real choice.
-                    if (effectiveShowMine) { setShowMine(false); setForceShowMine(false); }
-                    else setShowMine(true);
-                  }}
-                  style={({ pressed }) => [styles.toggleBtn, { backgroundColor: tc.primary }, pressed && { opacity: 0.85 }]}
-                >
-                  <Text style={styles.toggleBtnText}>{effectiveShowMine ? 'Hide my posts' : 'Show my posts'}</Text>
-                </Pressable>
-                {canFilterAuthors && (
-                  <Pressable
-                    onPress={() => { tap(); setFilterOpen(true); }}
-                    style={({ pressed }) => [
-                      styles.filterBtn,
-                      { borderColor: hiddenAuthors.size ? tc.primary : tc.border, backgroundColor: tc.inputBg },
-                      pressed && { opacity: 0.85 },
-                    ]}
-                    accessibilityRole="button"
-                    accessibilityLabel="Filter which friends show in your feed"
-                  >
-                    <Text style={[styles.filterBtnText, { color: hiddenAuthors.size ? tc.primary : tc.subtle }]}>
-                      {hiddenAuthors.size ? `Filter · ${hiddenAuthors.size}` : 'Filter'}
-                    </Text>
-                  </Pressable>
-                )}
+              <Text style={[styles.headerTitle, { color: tc.text }]}>Search</Text>
+              <View style={styles.headerBtnRow} accessibilityRole="radiogroup">
+                {PUBLIC_SORTS.map((o) => {
+                  const on = sort === o.key;
+                  return (
+                    <Pressable
+                      key={o.key}
+                      onPress={() => {
+                        if (on || loadingMore) return;
+                        selection();
+                        // Start clean: the old list and its cursor belong to the other sort.
+                        publicCursor.current = null;
+                        setPosts([]);
+                        setHasMore(true);
+                        setSort(o.key);
+                      }}
+                      style={({ pressed }) => [
+                        styles.filterBtn,
+                        { borderColor: on ? tc.primary : tc.border, backgroundColor: on ? tc.primary : tc.inputBg },
+                        pressed && { opacity: 0.85 },
+                      ]}
+                      accessibilityRole="radio"
+                      accessibilityState={{ selected: on }}
+                      accessibilityLabel={`Sort by ${o.label}`}
+                    >
+                      <Text style={[styles.filterBtnText, { color: on ? '#fff' : tc.subtle }]}>{o.label}</Text>
+                    </Pressable>
+                  );
+                })}
               </View>
             </View>
-          }
+          ) : (
+            <View style={[styles.headerCol, { backgroundColor: tc.card, borderBottomColor: tc.border }]}>
+              {/* One slim row: the title, and to its right two small icon toggles. Writing a post
+                  is the floating button at the bottom right (thumb reach), not a header button. */}
+              <View style={styles.headerRow}>
+                <Text style={[styles.headerTitle, styles.headerTitleInRow, { color: tc.text }]}>Feed</Text>
+                <View style={styles.headerIcons}>
+                  <Pressable
+                    onPress={() => {
+                      tap();
+                      // Toggle the DISPLAYED state. Hiding also clears the transient latch so a post
+                      // just created can be hidden; the saved preference tracks the user's real choice.
+                      if (effectiveShowMine) { setShowMine(false); setForceShowMine(false); }
+                      else setShowMine(true);
+                    }}
+                    hitSlop={8}
+                    style={({ pressed }) => [
+                      styles.headerIconBtn,
+                      { borderColor: effectiveShowMine ? tc.primary : tc.border, backgroundColor: effectiveShowMine ? tc.primary : tc.inputBg },
+                      pressed && { opacity: 0.8 },
+                    ]}
+                    accessibilityRole="switch"
+                    accessibilityState={{ checked: effectiveShowMine }}
+                    accessibilityLabel="Show my own posts in the feed"
+                  >
+                    <Ionicons name={effectiveShowMine ? 'person' : 'person-outline'} size={17} color={effectiveShowMine ? '#fff' : tc.subtle} />
+                  </Pressable>
+                  {canFilterAuthors && (
+                    <Pressable
+                      onPress={() => { tap(); setFilterOpen(true); }}
+                      hitSlop={8}
+                      style={({ pressed }) => [
+                        styles.headerIconBtn,
+                        { borderColor: hiddenAuthors.size ? tc.primary : tc.border, backgroundColor: tc.inputBg },
+                        pressed && { opacity: 0.8 },
+                      ]}
+                      accessibilityRole="button"
+                      accessibilityLabel={hiddenAuthors.size ? `Filter which friends show in your feed, ${hiddenAuthors.size} hidden` : 'Filter which friends show in your feed'}
+                    >
+                      <Ionicons name="funnel-outline" size={16} color={hiddenAuthors.size ? tc.primary : tc.subtle} />
+                    </Pressable>
+                  )}
+                </View>
+              </View>
+            </View>
+          )}
           ListEmptyComponent={
-            online ? (
+            online && isPublic ? (
+              <View style={styles.emptyState}>
+                <Text style={styles.emptyIcon}>🔎</Text>
+                <Text style={[styles.emptyTitle, { color: tc.text }]}>No public posts yet</Text>
+                <Text style={[styles.emptyBody, { color: tc.subtle }]}>
+                  Posts from people with a public profile show up here.
+                </Text>
+              </View>
+            ) : online ? (
               <View style={styles.emptyState}>
                 <Text style={styles.emptyIcon}>📰</Text>
                 <Text style={[styles.emptyTitle, { color: tc.text }]}>Your feed is quiet</Text>
@@ -975,6 +1205,9 @@ export default function Feed() {
                       {item.authorUsername}
                     </Text>
                   </Pressable>
+                  <Text style={[styles.postWhen, { color: tc.subtle }]} accessibilityLabel={item.createdAt.toLocaleString()}>
+                    {` · ${shortWhen(item.createdAt)}`}
+                  </Text>
                   <Pressable
                     onPress={() => { tap(); setMenuFor(item); }}
                     hitSlop={10}
@@ -1001,11 +1234,24 @@ export default function Feed() {
 
                 {item.url ? <LinkPreview url={item.url} /> : null}
 
+                {/* A long post shows its opening and a "Read more": the feed stays scannable, and
+                    the whole thing is one tap away without leaving the list. */}
                 <LinkifiedText
                   text={item.content}
                   style={[styles.postContent, { color: tc.text }]}
                   linkColor={tc.linkText}
+                  numberOfLines={isLong(item.content) && !expanded.has(item.id) ? CLAMP_LINES : undefined}
                 />
+                {isLong(item.content) && !expanded.has(item.id) ? (
+                  <Pressable
+                    onPress={() => { tap(); setExpanded((prev) => new Set(prev).add(item.id)); }}
+                    hitSlop={8}
+                    style={styles.readMoreBtn}
+                    accessibilityRole="button"
+                  >
+                    <Text style={[styles.readMoreTxt, { color: tc.linkText }]}>Read more</Text>
+                  </Pressable>
+                ) : null}
 
                 <View style={styles.postFooter}>
                   {commentsVisible ? (
@@ -1014,10 +1260,11 @@ export default function Feed() {
                       hitSlop={8}
                       style={({ pressed }) => [styles.viewCommentsBtn, pressed && { opacity: 0.7 }]}
                     >
-                      <Text style={[styles.viewCommentsTxt, { color: tc.linkText }]}>💬 View comments</Text>
+                      <Text style={[styles.viewCommentsTxt, { color: tc.linkText }]}>
+                        💬 {commentLabel(item.commentCount)}
+                      </Text>
                     </Pressable>
                   ) : <View />}
-                  <Text style={[styles.postDate, { color: tc.subtle }]}>{item.createdAt.toLocaleString()}</Text>
                 </View>
               </Pressable>
             );
@@ -1039,6 +1286,17 @@ export default function Feed() {
             )
           }
         />
+        {/* New post: the floating button, bottom right, where a thumb already is. */}
+        {isPublic ? null : (
+          <Pressable
+            onPress={() => { tap(); router.navigate('/create-post'); }}
+            style={({ pressed }) => [styles.fab, { bottom: 64 + Math.max(insets.bottom, 8) + 16 }, pressed && { opacity: 0.85, transform: [{ scale: 0.96 }] }]}
+            accessibilityRole="button"
+            accessibilityLabel="Write a new post"
+          >
+            <Ionicons name="create" size={26} color="#fff" />
+          </Pressable>
+        )}
         <BottomBar />
       </SafeAreaView>
 
@@ -1066,6 +1324,23 @@ export default function Feed() {
             {menuFor?.authorUid === auth.currentUser?.uid && myGlobalCommentsEnabled ? (
               <Pressable style={styles.menuRow} onPress={() => { selection(); if (menuFor) handleToggleComments(menuFor); setMenuFor(null); }}>
                 <Text style={[styles.menuText, { color: tc.text }]}>{menuFor?.commentsEnabled !== false ? 'Turn off comments' : 'Turn on comments'}</Text>
+              </Pressable>
+            ) : null}
+
+            {/* A public author's post has a web page anyone can open (lib/outsideLinks). */}
+            {menuFor?.isPublic && !menuFor.feedHidden && !menuFor.complaint ? (
+              <Pressable
+                style={styles.menuRow}
+                onPress={async () => {
+                  const p = menuFor;
+                  setMenuFor(null);
+                  if (!p) return;
+                  const res = await sharePostLink(p.id);
+                  if (res === 'copied') Alert.alert('Link copied');
+                  else if (res === 'private') Alert.alert("Can't share this one", 'Only posts from a public profile have a link.');
+                }}
+              >
+                <Text style={[styles.menuText, { color: tc.text }]}>Share link</Text>
               </Pressable>
             ) : null}
 
@@ -1220,6 +1495,18 @@ const styles = StyleSheet.create({
 
   toggleBtn: { alignSelf: 'center', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 10, backgroundColor: '#2F6FED' },
   toggleBtnText: { color: '#fff', fontWeight: '800' },
+  headerRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', minHeight: 34 },
+  headerTitleInRow: { marginBottom: 0 },
+  headerIcons: { position: 'absolute', right: 0, flexDirection: 'row', alignItems: 'center', gap: 8 },
+  headerIconBtn: { width: 34, height: 34, borderRadius: 17, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+  fab: {
+    position: 'absolute', right: 16, width: 58, height: 58, borderRadius: 29, backgroundColor: '#A855F7',
+    alignItems: 'center', justifyContent: 'center',
+    shadowColor: '#000', shadowOpacity: 0.3, shadowRadius: 8, shadowOffset: { width: 0, height: 4 }, elevation: 6,
+  },
+  postWhen: { fontSize: 13, marginBottom: 4 },
+  readMoreBtn: { alignSelf: 'flex-start', marginBottom: 6 },
+  readMoreTxt: { fontSize: 14, fontWeight: '700' },
   headerBtnRow: { flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 8 },
   newPostBtn: { flexDirection: 'row', alignItems: 'center', gap: 5, backgroundColor: '#A855F7' },
   filterBtn: { paddingHorizontal: 12, paddingVertical: 8, borderRadius: 10, borderWidth: 1 },
@@ -1234,7 +1521,7 @@ const styles = StyleSheet.create({
   filterState: { fontSize: 13, fontWeight: '800' },
 
   list: { padding: SCREEN_PAD, backgroundColor: '#fff' },
-  postContainer: { marginBottom: 16, padding: 16, backgroundColor: '#f9f9f9', borderRadius: 8, borderWidth: 1, borderColor: '#eee' },
+  postContainer: { marginBottom: 12, padding: 16, backgroundColor: '#f9f9f9', borderRadius: 8, borderWidth: 1, borderColor: '#eee' },
 
   postHeaderRow: { flexDirection: 'row', alignItems: 'center' },
   menuBtn: { marginLeft: 'auto', paddingHorizontal: 6, paddingVertical: 4 },
@@ -1247,7 +1534,7 @@ const styles = StyleSheet.create({
   complaintTagTxt: { fontSize: 12, fontWeight: '800', color: '#E0452B' },
   postTitle: { fontSize: 16, fontWeight: '700', color: '#111827', marginBottom: 6 },
   postLink: { color: '#2F6FED', textDecorationLine: 'underline', fontWeight: '600' },
-  postContent: { marginBottom: 8, color: '#111827', marginTop: 4 },
+  postContent: { marginBottom: 8, color: '#111827', marginTop: 4, fontSize: 15, lineHeight: 22 },
   postFooter: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 4 },
   postDate: { fontSize: 12, color: '#555' },
   viewCommentsBtn: { paddingVertical: 2 },

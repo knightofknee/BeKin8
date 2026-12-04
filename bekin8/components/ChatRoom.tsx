@@ -41,6 +41,7 @@ import { useOnline } from '../providers/NetworkProvider';
 import { formatTimeHHmmDisplay } from '../lib/beaconTime';
 import { useBeaconGoing } from '../lib/rsvp';
 import RsvpRallyActions from './RsvpRallyActions';
+import BeaconReminderSheet, { useMyReminder } from './BeaconReminderSheet';
 import HoloButton from './HoloButton';
 import TimePollSheet from './TimePollSheet';
 import { parseTimePoll, optionLabel, useTimeVotes, type TimePoll } from '../lib/timePoll';
@@ -52,6 +53,21 @@ import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import GifPicker, { PickedGif } from './GifPicker';
 import ProfilePeek, { type PeekTarget } from './ProfilePeek';
 import * as Clipboard from 'expo-clipboard';
+
+// People who joined from a shared link on the web (uid "guest_...", written by the server only)
+// go by the name they typed, like anyone else (Brian, 2026-12-03). The one difference is that
+// nobody checked who they are, so a small globe rides after the name. It replaces the old
+// "Carl (guest)"; messages written before the change still carry that suffix, so it is trimmed.
+const isWebGuest = (uid?: string | null) => !!uid && uid.startsWith('guest_');
+const guestName = (name?: string) => (name ? name.replace(/ \(guest\)$/, '') : name);
+function WebMark({ color }: { color: string }) {
+  return (
+    <Text accessibilityLabel=", joined from the web link">
+      {' '}
+      <Ionicons name="globe-outline" size={11} color={color} />
+    </Text>
+  );
+}
 
 type MediaAttachment = {
   provider: 'giphy';
@@ -309,6 +325,11 @@ export default function ChatRoom({ beaconId, maxHeight, onClose, style, targetMe
 
   const [startLabel, setStartLabel] = useState<string>('');
   const [timeLabel, setTimeLabel] = useState<string>('');
+  // The beacon's day and clock time, for the reminder bell (components/BeaconReminderSheet).
+  const [beaconDayMs, setBeaconDayMs] = useState(0);
+  const [beaconTimeHHmm, setBeaconTimeHHmm] = useState<string | null>(null);
+  const [reminderOpen, setReminderOpen] = useState(false);
+  const myReminderAt = useMyReminder(beaconId);
   const [ownerName, setOwnerName] = useState<string>('');
   const [ownerUid, setOwnerUid] = useState<string>('');
   const [attendeesOpen, setAttendeesOpen] = useState(false);
@@ -430,6 +451,9 @@ export default function ChatRoom({ beaconId, maxHeight, onClose, style, targetMe
 
         setTimeLabel(formatTimeHHmmDisplay(data?.timeHHmm));
         setTimePoll(parseTimePoll(data?.timePoll));
+        setBeaconDayMs(stMs || 0);
+        // An open vote has no time yet (its startAt is only the first option).
+        setBeaconTimeHHmm(data?.timePoll?.status === 'open' ? null : typeof data?.timeHHmm === 'string' ? data.timeHHmm : null);
 
         // Capture beacon message
         const msg = typeof data?.message === 'string' ? data.message.trim() : '';
@@ -819,45 +843,65 @@ export default function ChatRoom({ beaconId, maxHeight, onClose, style, targetMe
   // left room for two messages. Scroll up to see it, like any other chat.
   const ThreadHeader = (
     <>
+      {/* ONE compact row: Remind on the left, RSVP / Rally on the right, and the title, date and
+          going count in the space between them. The sides have a fixed width, so the middle is
+          truly centered and nothing can sit on top of the title or date; a long name wraps to a
+          second line inside the middle instead of running under a pill. */}
       <View style={[styles.slimHeader, { borderBottomColor: tc.border, backgroundColor: tc.headerBg }]}>
-        <Pressable onPress={() => openPeek(ownerUid, ownerName)} disabled={!ownerUid} hitSlop={4}>
-          <Text style={[styles.headerTitle, { color: tc.text }]} numberOfLines={1} ellipsizeMode="tail">
-            {ownerName ? `Beacon from ${ownerName}` : 'Beacon'}
-          </Text>
-        </Pressable>
-        {timePoll?.status === 'open' ? (
-          <Text style={[styles.headerDate, { color: tc.subtle }]}>Time TBD · voting is open</Text>
-        ) : (!!startLabel || !!timeLabel) && (
-          <Text style={[styles.headerDate, { color: tc.subtle }]}>
-            {startLabel}
-            {startLabel && timeLabel ? ' · ' : ''}
-            {timeLabel}
-          </Text>
-        )}
-        <Pressable
-          onPress={() => { tap(); setAttendeesOpen(true); }}
-          hitSlop={6}
-          style={({ pressed }) => [
-            styles.goingChip,
-            { backgroundColor: tc.inputBg, borderColor: tc.border },
-            pressed && { opacity: 0.85 },
-          ]}
-          accessibilityRole="button"
-          accessibilityLabel={`${attendees.count} going, tap to see who`}
-        >
-          <Text style={[styles.goingText, { color: tc.text }]}>
-            {attendees.count} going
-          </Text>
-        </Pressable>
-
-        {/* RSVP / Rally: a fully separate overlay in the right slice of the header; it does NOT touch
-            the centered title/date/going column. Hidden for the beacon's owner: they're already
-            counted as going. */}
-        {!!ownerUid && ownerUid !== me?.uid && (
-          <View style={styles.imInWrap} pointerEvents="box-none">
+        <View style={[styles.headerSide, { alignItems: 'flex-start' }]}>
+          {!!ownerUid && (
+            <Pressable
+              onPress={() => { tap(); setReminderOpen(true); }}
+              hitSlop={8}
+              style={({ pressed }) => [
+                styles.bellBtn,
+                { backgroundColor: myReminderAt ? tc.primary : tc.inputBg, borderColor: myReminderAt ? tc.primary : tc.border },
+                pressed && { opacity: 0.8 },
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel={myReminderAt ? 'Reminder set. Tap to change it' : 'Add a reminder for this beacon'}
+            >
+              <Ionicons name={myReminderAt ? 'notifications' : 'notifications-outline'} size={16} color={myReminderAt ? '#fff' : tc.text} />
+              <Text style={[styles.bellTxt, { color: myReminderAt ? '#fff' : tc.text }]}>{myReminderAt ? 'Set' : 'Remind'}</Text>
+            </Pressable>
+          )}
+        </View>
+        <View style={styles.headerMid}>
+          <Pressable onPress={() => openPeek(ownerUid, ownerName)} disabled={!ownerUid} hitSlop={4}>
+            <Text style={[styles.headerTitle, { color: tc.text }]} numberOfLines={2} ellipsizeMode="tail">
+              {ownerName ? `Beacon from ${ownerName}` : 'Beacon'}
+            </Text>
+          </Pressable>
+          {timePoll?.status === 'open' ? (
+            <Text style={[styles.headerDate, { color: tc.subtle }]}>Time TBD</Text>
+          ) : (!!startLabel || !!timeLabel) && (
+            <Text style={[styles.headerDate, { color: tc.subtle }]}>
+              {startLabel}
+              {startLabel && timeLabel ? ' · ' : ''}
+              {timeLabel}
+            </Text>
+          )}
+          <Pressable
+            onPress={() => { tap(); setAttendeesOpen(true); }}
+            hitSlop={6}
+            style={({ pressed }) => [
+              styles.goingChip,
+              { backgroundColor: tc.inputBg, borderColor: tc.border, marginTop: 5 },
+              pressed && { opacity: 0.85 },
+            ]}
+            accessibilityRole="button"
+            accessibilityLabel={`${attendees.count} going, tap to see who`}
+          >
+            <Text style={[styles.goingText, { color: tc.text }]}>
+              {attendees.count} going
+            </Text>
+          </Pressable>
+        </View>
+        <View style={[styles.headerSide, { alignItems: 'flex-end' }]}>
+          {!!ownerUid && ownerUid !== me?.uid && (
             <RsvpRallyActions ogId={beaconId} ogOwnerUid={ownerUid} ogOwnerName={ownerName} />
-          </View>
-        )}
+          )}
+        </View>
       </View>
 
       {!!beaconMessage && (
@@ -894,6 +938,16 @@ export default function ChatRoom({ beaconId, maxHeight, onClose, style, targetMe
 
   const PanelBody = (
     <>
+      <BeaconReminderSheet
+        visible={reminderOpen}
+        onClose={() => setReminderOpen(false)}
+        beaconId={beaconId}
+        isOwner={!!ownerUid && ownerUid === me?.uid}
+        ownerName={ownerName}
+        dayMs={beaconDayMs}
+        timeHHmm={beaconTimeHHmm}
+        note={beaconMessage}
+      />
       {timePoll && (
         <TimePollSheet
           visible={pollOpen}
@@ -905,26 +959,26 @@ export default function ChatRoom({ beaconId, maxHeight, onClose, style, targetMe
           ownerName={ownerName}
         />
       )}
-      {/* Group scheduling band: the holographic vote button while voting is open (the owner's says
-          "Pick the time"), or the locked-in time once decided (tap for the final tally). PINNED above
-          the thread, unlike the rest of the header: the chat opens at the newest message, so inside
-          the scrolling header nobody with any chat history ever saw the vote button. Steps aside
+      {/* Group scheduling band: the holographic availability button while it is open (the owner's
+          says "Pick the time"), or the locked-in time once decided (tap for the final counts). PINNED
+          above the thread, unlike the rest of the header: the chat opens at the newest message, so
+          inside the scrolling header nobody with any chat history ever saw the button. Steps aside
           while typing so the keyboard-up view is all messages. */}
       {timePoll && !kbVisible && (
         <View style={[styles.pollBand, { borderBottomColor: tc.border, backgroundColor: tc.headerBg }]}>
           {timePoll.status === 'open' ? (
             ownerUid === me?.uid ? (
               <HoloButton
-                label="🗳  Pick the time"
-                sublabel={pollVotes.voterCount ? `${pollVotes.voterCount} voted so far` : 'No votes yet'}
+                label="🗓  Pick the time"
+                sublabel={pollVotes.voterCount ? `${pollVotes.voterCount} shared availability` : 'No availability yet'}
                 onPress={() => setPollOpen(true)}
               />
             ) : pollVotes.mine?.length ? (
-              <HoloButton label="✓  You voted" sublabel="See how it's shaping up" muted onPress={() => setPollOpen(true)} />
+              <HoloButton label="✓  Availability submitted" sublabel="See how it's shaping up" muted onPress={() => setPollOpen(true)} />
             ) : (
               <HoloButton
-                label="🗳  Vote on a time"
-                sublabel={pollVotes.voterCount ? `${pollVotes.voterCount} already voted` : 'Be the first to vote'}
+                label="🗓  Mark the times that work"
+                sublabel={pollVotes.voterCount ? `${pollVotes.voterCount} shared availability` : 'Be the first'}
                 onPress={() => setPollOpen(true)}
               />
             )
@@ -1047,6 +1101,7 @@ export default function ChatRoom({ beaconId, maxHeight, onClose, style, targetMe
                       <Text style={styles.systemText} onPress={() => openPeek(item.actorUid, item.actorName)}>
                         <Text>{item.rally ? '🔥 ' : '✓ '}</Text>
                         <Text style={{ color: tc.primary, fontWeight: '800' }}>{item.actorName || 'Someone'}</Text>
+                        {isWebGuest(item.actorUid) ? <WebMark color={tc.subtle} /> : null}
                         <Text style={{ color: tc.subtle }}>{item.rally ? ' is rallying their friends' : ' is going'}</Text>
                       </Text>
                     ) : (
@@ -1092,7 +1147,8 @@ export default function ChatRoom({ beaconId, maxHeight, onClose, style, targetMe
                       onPress={() => openPeek(item.authorUid, item.authorName)}
                       suppressHighlighting
                     >
-                      {item.authorName || 'Friend'}
+                      {guestName(item.authorName) || 'Friend'}
+                      {isWebGuest(item.authorUid) ? <WebMark color={tc.subtle} /> : null}
                       {timeLabel ? <Text style={styles.senderTime}>{`  ·  ${timeLabel}`}</Text> : null}
                     </Text>
                   ) : timeLabel ? (
@@ -1400,29 +1456,19 @@ const styles = StyleSheet.create({
   },
 
   slimHeader: {
-    flexDirection: 'column',
+    flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: 10,
-    paddingVertical: 10,
+    paddingVertical: 8,
     borderBottomWidth: 1,
     borderBottomColor: '#E5E7EB',
     backgroundColor: '#F8FAFF',
   },
-  // RSVP / Rally overlay. Occupies the right slice of the header (left:'65%' -> right:0) and centers its
-  // content, so the chip sits closer to the right edge (roughly halving the old gap to the container
-  // edge) while staying clear of the centered going chip. Bottom padding matches the header's
-  // paddingVertical so it sits level with the going chip's bottom. This is a pure overlay: it never
-  // affects the layout of the centered title/date/going column.
-  imInWrap: {
-    position: 'absolute',
-    left: '65%',
-    right: 0,
-    top: 0,
-    bottom: 0,
-    alignItems: 'center',
-    justifyContent: 'flex-end',
-    paddingBottom: 10,
-  },
+  // Fixed-width sides (Remind | RSVP / Rally) and the title block between them.
+  headerSide: { width: 92, justifyContent: 'center' },
+  headerMid: { flex: 1, alignItems: 'center', paddingHorizontal: 6 },
+  bellBtn: { flexDirection: 'row', alignItems: 'center', gap: 4, borderWidth: 1, borderRadius: 999, paddingHorizontal: 9, paddingVertical: 6 },
+  bellTxt: { fontSize: 13, fontWeight: '800' },
   headerTitle: {
     fontSize: 15,
     fontWeight: '800',
@@ -1436,7 +1482,6 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
   goingChip: {
-    marginTop: 8,
     paddingHorizontal: 8,
     paddingVertical: 4,
     borderRadius: 999,

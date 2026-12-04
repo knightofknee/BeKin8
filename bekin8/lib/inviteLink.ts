@@ -41,6 +41,14 @@ export function parseBeaconToken(url: string | null | undefined): string | null 
   return m ? m[1] : null;
 }
 
+/** The web guest id riding on an invite link (&g=...): the person said "I'm in" on the invite
+ *  page before opening the app, and the server moves that RSVP onto their account at redeem. */
+export function parseGuestId(url: string | null | undefined): string | null {
+  if (!url || !parseInviteCode(url)) return null;
+  const m = url.match(/[?&]g=([a-z0-9]{12,32})(?:[&#]|$)/);
+  return m ? m[1] : null;
+}
+
 /**
  * Coerce arbitrary text (e.g. clipboard contents) into an invite code.
  * Accepts a bare 6-char code or a full invite URL. Returns null if neither matches.
@@ -74,7 +82,7 @@ export async function getPendingInvite(): Promise<string | null> {
 
 export async function clearPendingInvite(): Promise<void> {
   try {
-    await AsyncStorage.multiRemove([PENDING_KEY, PENDING_BEACON_KEY, PENDING_VIA_KEY]);
+    await AsyncStorage.multiRemove([PENDING_KEY, PENDING_BEACON_KEY, PENDING_VIA_KEY, PENDING_GUEST_KEY]);
   } catch {
     /* ignore */
   }
@@ -84,23 +92,28 @@ export async function clearPendingInvite(): Promise<void> {
 // 'install' = carried through the store, 'web' = the browser app). Both ride along to redeem.
 const PENDING_BEACON_KEY = "@bekin_pending_invite_beacon";
 const PENDING_VIA_KEY = "@bekin_pending_invite_via";
+const PENDING_GUEST_KEY = "@bekin_pending_invite_guest";
+const GUEST_RE = /^[a-z0-9]{12,32}$/;
 export type InviteVia = "link" | "install" | "web";
 
-export async function stashPendingInviteExtras(beaconToken: string | null, via: InviteVia): Promise<void> {
+export async function stashPendingInviteExtras(beaconToken: string | null, via: InviteVia, guestId?: string | null): Promise<void> {
   try {
     if (beaconToken && /^[a-z0-9]{16}$/.test(beaconToken)) await AsyncStorage.setItem(PENDING_BEACON_KEY, beaconToken);
     else await AsyncStorage.removeItem(PENDING_BEACON_KEY);
+    if (guestId && GUEST_RE.test(guestId)) await AsyncStorage.setItem(PENDING_GUEST_KEY, guestId);
+    else await AsyncStorage.removeItem(PENDING_GUEST_KEY);
     await AsyncStorage.setItem(PENDING_VIA_KEY, via);
   } catch {
     /* ignore */
   }
 }
 
-export async function getPendingInviteExtras(): Promise<{ beaconToken?: string; via: InviteVia }> {
+export async function getPendingInviteExtras(): Promise<{ beaconToken?: string; via: InviteVia; guestId?: string }> {
   try {
-    const [[, b], [, v]] = await AsyncStorage.multiGet([PENDING_BEACON_KEY, PENDING_VIA_KEY]);
+    const [[, b], [, v], [, g]] = await AsyncStorage.multiGet([PENDING_BEACON_KEY, PENDING_VIA_KEY, PENDING_GUEST_KEY]);
     return {
       beaconToken: b && /^[a-z0-9]{16}$/.test(b) ? b : undefined,
+      guestId: g && GUEST_RE.test(g) ? g : undefined,
       via: v === "install" || v === "web" ? v : "link",
     };
   } catch {
@@ -124,10 +137,10 @@ export type RedeemResult = {
 /** Call the server to redeem a code into an accepted friendship. */
 export async function redeemInviteCode(
   code: string,
-  extras?: { beaconToken?: string; via?: InviteVia }
+  extras?: { beaconToken?: string; via?: InviteVia; guestId?: string }
 ): Promise<RedeemResult> {
   const fn = httpsCallable(getFunctions(), "redeemInvite");
-  const res = await fn({ code, beaconToken: extras?.beaconToken, via: extras?.via });
+  const res = await fn({ code, beaconToken: extras?.beaconToken, via: extras?.via, guestId: extras?.guestId });
   return ((res.data as RedeemResult) ?? { ok: false });
 }
 
@@ -183,8 +196,9 @@ export async function captureInstallReferrerInvite(): Promise<boolean> {
     const m = /(?:^|[&?])bekin_invite=([A-Za-z0-9]{6})(?:&|$)/.exec(ref);
     if (!m) return false;
     const b = /(?:^|[&?])bekin_b=([a-z0-9]{16})(?:&|$)/.exec(ref);
+    const g = /(?:^|[&?])bekin_g=([a-z0-9]{12,32})(?:&|$)/.exec(ref);
     await stashPendingInvite(m[1].toUpperCase());
-    await stashPendingInviteExtras(b ? b[1] : null, "install");
+    await stashPendingInviteExtras(b ? b[1] : null, "install", g ? g[1] : null);
     return true;
   } catch {
     return false; // module missing or referrer unavailable; retry next launch is fine
@@ -194,7 +208,7 @@ export async function captureInstallReferrerInvite(): Promise<boolean> {
 // iOS: Apple passes nothing through an App Store install, so the landing page records the visit
 // (code + hashed IP) server-side and the app claims it here on first launch. CLAIM-ALL: every
 // live visit on this network comes back, so a room of sharers all connect with the newcomer.
-export type DeferredInvite = { code: string; inviterUsername?: string; beaconToken?: string };
+export type DeferredInvite = { code: string; inviterUsername?: string; beaconToken?: string; guestId?: string };
 export async function claimDeferredInvites(): Promise<DeferredInvite[]> {
   const fn = httpsCallable(getFunctions(), "claimInviteVisit");
   const res = await fn({});
@@ -206,5 +220,6 @@ export async function claimDeferredInvites(): Promise<DeferredInvite[]> {
       code: String(i.code),
       inviterUsername: typeof i.inviterUsername === "string" && i.inviterUsername ? i.inviterUsername : undefined,
       beaconToken: typeof i.beaconToken === "string" && /^[a-z0-9]{16}$/.test(i.beaconToken) ? i.beaconToken : undefined,
+      guestId: typeof i.guestId === "string" && GUEST_RE.test(i.guestId) ? i.guestId : undefined,
     }));
 }

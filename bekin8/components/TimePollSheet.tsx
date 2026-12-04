@@ -1,17 +1,20 @@
 // components/TimePollSheet.tsx
 // The group-scheduling sheet, opened from the beacon chat's holographic button.
-//   Friends: tap every time that works, then "Lock in my vote" (confetti + a cheer).
-//   Everyone: each option shows a live bar of how many people it works for; tap the bar to see who.
-//   Owner: picks the winner ("Lock in"), which moves the beacon to that day + time and notifies
-//   everyone who RSVP'd or voted (functions/src/index.ts onBeaconTimeDecided).
+// This is NOT a vote (Brian): friends share their AVAILABILITY, and the owner uses it to decide.
+// Only the internal names (TimePoll, TimeVotes, castTimeVote) still say otherwise.
+//   Friends: tap every time that works, then "Lock in my availability". The button then turns
+//     green ("Availability submitted, Done") and closes the sheet back to the chat.
+//   Everyone: each option shows a bar of how many people it works for (a friend's own taps count
+//     right away, before they lock in); tap the bar to see who.
+//   Owner: picks the time ("Lock in"), which moves the beacon to that day + time and notifies
+//   everyone who RSVP'd or shared availability (functions/src/index.ts onBeaconTimeDecided).
 import React, { useEffect, useMemo, useState } from 'react';
 import { Alert, Modal, Pressable, ScrollView, StyleSheet, Text, View, ActivityIndicator } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import Animated, { useAnimatedStyle, useSharedValue, withSpring, withTiming } from 'react-native-reanimated';
 import { useTheme } from '../providers/ThemeProvider';
 import { selection, success, tap } from '../utils/haptics';
-import ConfettiBurst from './ConfettiBurst';
+import { auth } from '../firebase.config';
 import {
   castTimeVote,
   decideTime,
@@ -34,19 +37,14 @@ type Props = {
   ownerName: string;
 };
 
-const CHEERS = ["You're in the mix! 🎉", 'Vote locked in! 🙌', 'Counted! ✨'];
+const SUBMITTED_GREEN = '#16A34A';
 
-// The live bar for one option: fills to its share of the leader, springs as votes land.
+// The bar for one option: its share of the leader, drawn at its size (no entrance, no bounce).
 function VoteBar({ count, max, leader, color, track }: { count: number; max: number; leader: boolean; color: string; track: string }) {
-  const w = useSharedValue(0);
-  useEffect(() => {
-    w.value = withSpring(max > 0 ? count / max : 0, { damping: 16, stiffness: 140 });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [count, max]);
-  const st = useAnimatedStyle(() => ({ width: `${Math.max(0, Math.min(1, w.value)) * 100}%` }));
+  const share = max > 0 ? Math.max(0, Math.min(1, count / max)) : 0;
   return (
     <View style={[styles.barTrack, { backgroundColor: track }]}>
-      <Animated.View style={[styles.barFill, { backgroundColor: leader ? '#F5B83D' : color }, st]} />
+      <View style={[styles.barFill, { backgroundColor: leader ? '#F5B83D' : color, width: `${share * 100}%` }]} />
     </View>
   );
 }
@@ -64,6 +62,111 @@ function VoterChips({ voters, color, bg }: { voters: Voter[]; color: string; bg:
   );
 }
 
+// ONE OPTION ROW, as drawn in the sheet: the tick + day + time (tappable when `onToggle` is given),
+// whatever sits at its right end, and the bar with its count (tap it to see who). Presentational,
+// so the tour's working demo (components/tutorial/TourDemos) draws the very same row.
+export function TimeOptionRow({
+  option, picked, count, max, leader, winner = false, dimmed = false, onToggle, expanded, onExpand, voters, right,
+}: {
+  option: TimeOption;
+  picked: boolean;
+  count: number;
+  max: number;
+  leader: boolean;
+  winner?: boolean;
+  dimmed?: boolean;
+  /** Given = this person can mark the time; omitted = a plain label (the owner, or a decided ask). */
+  onToggle?: () => void;
+  expanded: boolean;
+  onExpand: () => void;
+  voters: Voter[];
+  right?: React.ReactNode;
+}) {
+  const { colors } = useTheme();
+  const o = option;
+  return (
+    <View
+      style={[
+        styles.row,
+        { backgroundColor: colors.inputBg, borderColor: winner ? '#F5B83D' : picked ? colors.primary : colors.border },
+        (winner || picked) && { borderWidth: 2 },
+        dimmed && { opacity: 0.55 },
+      ]}
+    >
+      <View style={styles.rowTop}>
+        {onToggle ? (
+          <Pressable
+            onPress={onToggle}
+            hitSlop={8}
+            style={styles.labelPress}
+            accessibilityRole="checkbox"
+            accessibilityState={{ checked: picked }}
+            accessibilityLabel={optionLabel(o)}
+          >
+            <Ionicons
+              name={picked ? 'checkmark-circle' : 'ellipse-outline'}
+              size={26}
+              color={picked ? colors.primary : colors.subtle}
+            />
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.day, { color: colors.text }]}>{optionDayLabel(o)}</Text>
+              <Text style={[styles.time, { color: colors.subtle }]}>{optionTimeLabel(o)}</Text>
+            </View>
+          </Pressable>
+        ) : (
+          <View style={styles.labelPress}>
+            {winner ? <Ionicons name="trophy" size={22} color="#F5B83D" /> : null}
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.day, { color: colors.text }]}>{optionDayLabel(o)}</Text>
+              <Text style={[styles.time, { color: colors.subtle }]}>{optionTimeLabel(o)}</Text>
+            </View>
+          </View>
+        )}
+        {right ?? null}
+      </View>
+
+      {/* The bar: tap it to see who's in. */}
+      <Pressable
+        onPress={onExpand}
+        style={styles.barRow}
+        accessibilityRole="button"
+        accessibilityLabel={`${count} can make ${optionLabel(o)}. Tap to see who.`}
+      >
+        <VoteBar count={count} max={max} leader={leader || winner} color={colors.primary} track={colors.border} />
+        <Text style={[styles.count, { color: colors.text }]}>{count}</Text>
+        <Ionicons name={expanded ? 'chevron-up' : 'chevron-down'} size={16} color={colors.subtle} />
+      </Pressable>
+      {expanded && <VoterChips voters={voters} color={colors.text} bg={colors.card} />}
+    </View>
+  );
+}
+
+// The friend's one button: "Lock in my availability", then the green "Availability submitted".
+export function AvailabilityCta({ submitted, changed, busy = false, onPress }: { submitted: boolean; changed: boolean; busy?: boolean; onPress: () => void }) {
+  const { colors } = useTheme();
+  return (
+    <Pressable
+      onPress={onPress}
+      disabled={busy || (!changed && !submitted)}
+      style={[styles.cta, { backgroundColor: submitted ? SUBMITTED_GREEN : changed ? colors.primary : colors.border }]}
+      accessibilityRole="button"
+      accessibilityLabel={submitted ? 'Availability submitted' : undefined}
+    >
+      {busy ? (
+        <ActivityIndicator color="#fff" />
+      ) : (
+        <Text style={[styles.ctaTxt, !changed && !submitted && { color: colors.subtle }]}>
+          {submitted ? 'Availability submitted ✓' : changed ? 'Lock in my availability' : 'Tap the times that work'}
+        </Text>
+      )}
+    </Pressable>
+  );
+}
+
+/** The friend's view of the sheet's heading and hint, for the tour demo. */
+export const AVAILABILITY_TITLE = 'When works for you?';
+export const AVAILABILITY_SUB = 'Tap every time that works for you. Tap a bar to see who else can make it.';
+
 export default function TimePollSheet({ visible, onClose, beaconId, poll, isOwner, myName, ownerName }: Props) {
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
@@ -71,26 +174,36 @@ export default function TimePollSheet({ visible, onClose, beaconId, poll, isOwne
   const [picks, setPicks] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [burst, setBurst] = useState(0);
-  const [cheer, setCheer] = useState<string | null>(null);
-  const cheerOp = useSharedValue(0);
 
   const open = poll.status === 'open';
   const canVote = open && !isOwner;
 
-  // Seed my picks from my saved vote each time the sheet opens (and once votes load).
+  // Seed my picks from what I submitted each time the sheet opens (and once it loads).
   useEffect(() => {
     if (!visible) return;
     setPicks(new Set(mine ?? []));
-    setCheer(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible, loaded]);
 
+  // Who each time works for, as shown. For a friend marking times, their own row follows what is
+  // tapped RIGHT NOW (before they lock in): whatever they submitted earlier is taken out and the
+  // current selection put in its place, so nobody is counted twice.
+  const meUid = auth.currentUser?.uid ?? null;
+  const shown = useMemo(() => {
+    const out: Record<string, Voter[]> = {};
+    for (const o of poll.options) {
+      const saved = byOption[o.id] ?? [];
+      if (!canVote || !meUid) { out[o.id] = saved; continue; }
+      const others = saved.filter((v) => v.uid !== meUid);
+      out[o.id] = picks.has(o.id) ? [...others, { uid: meUid, name: myName || 'Someone' }] : others;
+    }
+    return out;
+  }, [poll.options, byOption, picks, canVote, meUid, myName]);
   const counts = useMemo(() => {
     const c: Record<string, number> = {};
-    for (const o of poll.options) c[o.id] = (byOption[o.id] ?? []).length;
+    for (const o of poll.options) c[o.id] = shown[o.id].length;
     return c;
-  }, [poll.options, byOption]);
+  }, [poll.options, shown]);
   const max = Math.max(0, ...Object.values(counts));
   const decided = poll.options.find((o) => o.id === poll.decidedId) ?? null;
   const changed = useMemo(() => {
@@ -99,18 +212,6 @@ export default function TimePollSheet({ visible, onClose, beaconId, poll, isOwne
     for (const id of picks) if (!saved.has(id)) return true;
     return false;
   }, [mine, picks]);
-
-  const celebrate = (text: string) => {
-    success();
-    setBurst((b) => b + 1);
-    setCheer(text);
-    cheerOp.value = 0;
-    cheerOp.value = withTiming(1, { duration: 220 });
-  };
-  const cheerStyle = useAnimatedStyle(() => ({
-    opacity: cheerOp.value,
-    transform: [{ scale: 0.9 + cheerOp.value * 0.1 }],
-  }));
 
   const toggle = (id: string) => {
     if (!canVote) return;
@@ -128,10 +229,10 @@ export default function TimePollSheet({ visible, onClose, beaconId, poll, isOwne
     setBusy(true);
     try {
       await castTimeVote(beaconId, poll.options.filter((o) => picks.has(o.id)).map((o) => o.id), myName);
-      if (picks.size) celebrate(CHEERS[Math.floor(Math.random() * CHEERS.length)]);
+      if (picks.size) success();
       else tap();
     } catch {
-      Alert.alert("Couldn't save your vote", 'Check your connection and try again.');
+      Alert.alert("Couldn't save your availability", 'Check your connection and try again.');
     } finally {
       setBusy(false);
     }
@@ -140,7 +241,7 @@ export default function TimePollSheet({ visible, onClose, beaconId, poll, isOwne
   const lockIn = (o: TimeOption) => {
     Alert.alert(
       `Lock in ${optionLabel(o)}?`,
-      'Everyone who RSVP’d or voted gets a notification, and your beacon moves to this day and time.',
+      'Everyone who RSVP’d or shared availability gets a notification, and your beacon moves to this day and time.',
       [
         { text: 'Not yet', style: 'cancel' },
         {
@@ -149,7 +250,7 @@ export default function TimePollSheet({ visible, onClose, beaconId, poll, isOwne
             setBusy(true);
             try {
               await decideTime(beaconId, o);
-              celebrate('Locked in! Everyone who voted or RSVP\u2019d gets a ping 🎉');
+              success();
             } catch {
               Alert.alert("Couldn't lock it in", 'Check your connection and try again.');
             } finally {
@@ -161,16 +262,18 @@ export default function TimePollSheet({ visible, onClose, beaconId, poll, isOwne
     );
   };
 
-  const title = !open ? "It's set!" : isOwner ? 'Pick the time' : 'When works for you?';
+  const title = !open ? "It's set!" : isOwner ? 'Pick the time' : AVAILABILITY_TITLE;
   const sub = !open
     ? decided
       ? `${ownerName || 'They'} locked in ${optionLabel(decided)}.`
-      : 'Voting is closed.'
+      : 'The time is set.'
     : isOwner
     ? voterCount
-      ? `${voterCount} ${voterCount === 1 ? 'friend has' : 'friends have'} voted. Tap a bar to see who, then lock one in.`
-      : 'No votes yet. Friends vote from the chat; tap a bar to see who picked it.'
-    : 'Tap every time that works for you. Tap a bar to see who else is in.';
+      ? `${voterCount} ${voterCount === 1 ? 'friend has' : 'friends have'} shared availability. Tap a bar to see who, then lock one in.`
+      : 'No availability yet. Friends mark the times that work; tap a bar to see who can make it.'
+    : AVAILABILITY_SUB;
+  // What I submitted is still exactly what is selected: the button is the way back to the chat.
+  const submitted = !changed && !!mine?.length;
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
@@ -191,50 +294,24 @@ export default function TimePollSheet({ visible, onClose, beaconId, poll, isOwne
           ) : (
             <ScrollView style={{ maxHeight: 420 }} contentContainerStyle={{ gap: 10, paddingVertical: 12 }}>
               {poll.options.map((o) => {
-                const picked = picks.has(o.id);
                 const isWinner = decided?.id === o.id;
                 const count = counts[o.id] ?? 0;
-                const leader = open && count > 0 && count === max;
                 return (
-                  <View
+                  <TimeOptionRow
                     key={o.id}
-                    style={[
-                      styles.row,
-                      { backgroundColor: colors.inputBg, borderColor: isWinner ? '#F5B83D' : picked ? colors.primary : colors.border },
-                      (isWinner || picked) && { borderWidth: 2 },
-                      !open && !isWinner && { opacity: 0.55 },
-                    ]}
-                  >
-                    <View style={styles.rowTop}>
-                      {canVote ? (
-                        <Pressable
-                          onPress={() => toggle(o.id)}
-                          hitSlop={8}
-                          style={styles.labelPress}
-                          accessibilityRole="checkbox"
-                          accessibilityState={{ checked: picked }}
-                          accessibilityLabel={optionLabel(o)}
-                        >
-                          <Ionicons
-                            name={picked ? 'checkmark-circle' : 'ellipse-outline'}
-                            size={26}
-                            color={picked ? colors.primary : colors.subtle}
-                          />
-                          <View style={{ flex: 1 }}>
-                            <Text style={[styles.day, { color: colors.text }]}>{optionDayLabel(o)}</Text>
-                            <Text style={[styles.time, { color: colors.subtle }]}>{optionTimeLabel(o)}</Text>
-                          </View>
-                        </Pressable>
-                      ) : (
-                        <View style={styles.labelPress}>
-                          {isWinner ? <Ionicons name="trophy" size={22} color="#F5B83D" /> : null}
-                          <View style={{ flex: 1 }}>
-                            <Text style={[styles.day, { color: colors.text }]}>{optionDayLabel(o)}</Text>
-                            <Text style={[styles.time, { color: colors.subtle }]}>{optionTimeLabel(o)}</Text>
-                          </View>
-                        </View>
-                      )}
-                      {isOwner && open ? (
+                    option={o}
+                    picked={picks.has(o.id)}
+                    count={count}
+                    max={max}
+                    leader={open && count > 0 && count === max}
+                    winner={isWinner}
+                    dimmed={!open && !isWinner}
+                    onToggle={canVote ? () => toggle(o.id) : undefined}
+                    expanded={expanded === o.id}
+                    onExpand={() => { tap(); setExpanded((e) => (e === o.id ? null : o.id)); }}
+                    voters={shown[o.id] ?? []}
+                    right={
+                      isOwner && open ? (
                         <Pressable
                           onPress={() => lockIn(o)}
                           disabled={busy}
@@ -246,61 +323,33 @@ export default function TimePollSheet({ visible, onClose, beaconId, poll, isOwne
                         </Pressable>
                       ) : isWinner ? (
                         <Text style={styles.winnerTag}>LOCKED IN</Text>
-                      ) : null}
-                    </View>
-
-                    {/* The bar: tap it to see who's in. */}
-                    <Pressable
-                      onPress={() => { tap(); setExpanded((e) => (e === o.id ? null : o.id)); }}
-                      style={styles.barRow}
-                      accessibilityRole="button"
-                      accessibilityLabel={`${count} ${count === 1 ? 'person' : 'people'} for ${optionLabel(o)}. Tap to see who.`}
-                    >
-                      <VoteBar count={count} max={max} leader={leader || isWinner} color={colors.primary} track={colors.border} />
-                      <Text style={[styles.count, { color: colors.text }]}>{count}</Text>
-                      <Ionicons name={expanded === o.id ? 'chevron-up' : 'chevron-down'} size={16} color={colors.subtle} />
-                    </Pressable>
-                    {expanded === o.id && (
-                      <VoterChips voters={byOption[o.id] ?? []} color={colors.text} bg={colors.card} />
-                    )}
-                  </View>
+                      ) : null
+                    }
+                  />
                 );
               })}
             </ScrollView>
           )}
 
           {canVote ? (
-            <Pressable
-              onPress={submit}
-              disabled={busy || !changed}
-              style={[styles.cta, { backgroundColor: changed ? colors.primary : colors.border }]}
-              accessibilityRole="button"
-            >
-              {busy ? (
-                <ActivityIndicator color="#fff" />
-              ) : (
-                <Text style={[styles.ctaTxt, !changed && { color: colors.subtle }]}>
-                  {!changed ? (mine?.length ? 'Your vote is in ✓' : 'Pick at least one time') : mine?.length ? 'Update my vote' : 'Lock in my vote'}
-                </Text>
-              )}
-            </Pressable>
-          ) : isOwner && open ? (
-            <Text style={[styles.foot, { color: colors.subtle }]}>
-              Locking in moves your beacon to that day and time and notifies everyone who RSVP&apos;d or voted.
-            </Text>
-          ) : null}
-
-          {cheer ? (
-            <Animated.View pointerEvents="none" style={[styles.cheer, cheerStyle]}>
-              <Text style={[styles.cheerTxt, { color: colors.text }]}>{cheer}</Text>
-              {canVote ? (
-                <Text style={[styles.cheerSub, { color: colors.subtle }]}>
+            <>
+              <AvailabilityCta
+                submitted={submitted}
+                changed={changed}
+                busy={busy}
+                onPress={submitted ? () => { tap(); onClose(); } : submit}
+              />
+              {submitted ? (
+                <Text style={[styles.foot, { color: colors.subtle, marginTop: 10 }]}>
                   {`${ownerName || 'They'} will lock in a time, and you'll get a ping.`}
                 </Text>
               ) : null}
-            </Animated.View>
+            </>
+          ) : isOwner && open ? (
+            <Text style={[styles.foot, { color: colors.subtle }]}>
+              Locking in moves your beacon to that day and time and notifies everyone who RSVP&apos;d or shared availability.
+            </Text>
           ) : null}
-          <ConfettiBurst burstKey={burst} />
         </View>
       </View>
     </Modal>
@@ -333,7 +382,7 @@ const styles = StyleSheet.create({
   cta: { borderRadius: 14, paddingVertical: 15, alignItems: 'center', marginTop: 4 },
   ctaTxt: { color: '#fff', fontSize: 16, fontWeight: '900' },
   foot: { fontSize: 13, lineHeight: 18, textAlign: 'center', marginTop: 4 },
-  cheer: { alignItems: 'center', marginTop: 12 },
-  cheerTxt: { fontSize: 18, fontWeight: '900' },
-  cheerSub: { fontSize: 13, marginTop: 2 },
 });
+
+/** The sheet's own styles, for the tour demo's heading (title, sub, foot). */
+export const timePollStyles = styles;

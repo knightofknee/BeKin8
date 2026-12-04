@@ -21,6 +21,17 @@
 //            (+ for a beacon: rallyUids, the friends a rallier invited into its chat; see
 //             extendRallyAudience in index.ts.)
 //
+// PUBLIC PROFILES (2026-11-26). A profile with `publicProfile: true` makes its POSTS (never its
+// beacons) public: each post gets `public: true`, which the Search tab queries.
+//
+// FOLLOWERS ARE NOT IN ANY AUDIENCE LIST (changed 2026-11-30). They used to be copied onto every
+// post of the person they follow, which meant one follow or unfollow rewrote ALL of that author's
+// posts, and a popular author's posts each carried their whole follower list. Now a follow is just
+// its own small doc (Follows/{follower_followee}), and the follower's FEED asks for the public
+// posts of the people they follow (app/feed.tsx). Nothing is rewritten when someone follows, and
+// a post's size no longer grows with its author's following. Followers may still comment: the
+// comment rule checks for the Follows doc (firestore.rules).
+//
 // The friends-of-friends part mirrors getFriendsOfFriends exactly: distance EXACTLY 2, both sides
 // must have opted in (the feature is symmetric), and a block in either direction removes the pair.
 // Because it is symmetric, stamping it from the owner's side is sufficient: if A and C are mutually
@@ -31,7 +42,8 @@
 // affected neighbourhood rather than trying to patch individual entries.
 import { getApps, getApp, initializeApp } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
-import { onDocumentCreated, onDocumentDeleted, onDocumentUpdated } from 'firebase-functions/v2/firestore';
+import { FieldValue } from 'firebase-admin/firestore';
+import { onDocumentCreated, onDocumentDeleted, onDocumentUpdated, onDocumentWritten } from 'firebase-functions/v2/firestore';
 import { markOnce } from './funnel.js';
 import { logger } from 'firebase-functions';
 
@@ -136,35 +148,131 @@ export async function audienceFor(ownerUid: string): Promise<string[]> {
   return Array.from(new Set([ownerUid, ...friends, ...fof]));
 }
 
-/** Recompute and rewrite audienceUids across everything `ownerUid` owns. */
+async function isPublicProfile(uid: string): Promise<boolean> {
+  const snap = await db.collection('Profiles').doc(uid).get();
+  return snap.exists && (snap.data() as any)?.publicProfile === true;
+}
+
+/**
+ * Who may read `ownerUid`'s POSTS through the audience list, and whether those posts are public.
+ * (A public owner's followers are NOT in the list: see the note at the top of this file.)
+ */
+export async function postAudienceFor(
+  ownerUid: string,
+  base?: string[]
+): Promise<{ audience: string[]; isPublic: boolean }> {
+  const audience = base ?? (await audienceFor(ownerUid));
+  return { audience, isPublic: await isPublicProfile(ownerUid) };
+}
+
+/**
+ * The audience fields for ONE post.
+ *
+ * A post made "my profile only" (`feedHidden`, complaint mode) must not reach friends' feeds. The
+ * feed is one query on `audienceUids`, on every build since the audience change, and builds
+ * already in the stores know nothing of `feedHidden`: they showed these posts to friends. So the
+ * data itself keeps them out. Such a post carries only its author in `audienceUids`, and the
+ * people who may see it on the author's profile (and comment on it) in `profileAudienceUids`,
+ * which only the profile screen queries. An ordinary post has no `profileAudienceUids`.
+ * `feedHidden` is set when the post is created and the app never flips it afterwards.
+ */
+export function postAudienceFields(
+  data: any,
+  ownerUid: string,
+  post: { audience: string[]; isPublic: boolean }
+): Record<string, unknown> {
+  if (data?.feedHidden === true) {
+    return { audienceUids: [ownerUid], profileAudienceUids: post.audience, public: post.isPublic };
+  }
+  return {
+    audienceUids: post.audience,
+    public: post.isPublic,
+    ...(data?.profileAudienceUids !== undefined ? { profileAudienceUids: FieldValue.delete() } : {}),
+  };
+}
+
+/** Live comments on a post (soft-deleted ones do not count). */
+async function liveCommentCount(postRef: FirebaseFirestore.DocumentReference): Promise<number> {
+  const [all, gone] = await Promise.all([
+    postRef.collection('comments').count().get(),
+    postRef.collection('comments').where('deleted', '==', true).count().get(),
+  ]);
+  return Math.max(0, all.data().count - gone.data().count);
+}
+
+function sameMembers(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  const set = new Set(a);
+  return b.every((x) => set.has(x));
+}
+
+/**
+ * Recompute and rewrite audienceUids across everything `ownerUid` owns.
+ *
+ * Runs overlap: flipping Public on then off (or follow then unfollow) starts two of these, and the
+ * slower, OLDER one could commit last and leave a private profile's posts public. So after writing,
+ * the inputs are read again, and the stamp is redone if they moved underneath it.
+ */
 async function restampOwner(ownerUid: string): Promise<number> {
+  let written = 0;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const done = await restampOwnerOnce(ownerUid);
+    written += done.written;
+    const now = await postAudienceFor(ownerUid);
+    if (now.isPublic === done.post.isPublic && sameMembers(now.audience, done.post.audience)) break;
+    logger.info('audience: inputs changed mid-restamp, redoing', { ownerUid, attempt });
+  }
+  return written;
+}
+
+async function restampOwnerOnce(
+  ownerUid: string
+): Promise<{ written: number; post: { audience: string[]; isPublic: boolean } }> {
   const audience = await audienceFor(ownerUid);
+  const post = await postAudienceFor(ownerUid, audience);
   const [posts, beacons] = await Promise.all([
     db.collection('Posts').where('author', '==', ownerUid).get(),
     db.collection('Beacons').where('ownerUid', '==', ownerUid).get(),
   ]);
 
+  // "Most comments" sorting in Search orders on commentCount, and a query ordered on a field skips
+  // every doc that lacks it. Posts older than the counter get theirs filled in here.
+  const missingCount = post.isPublic
+    ? posts.docs.filter((d) => typeof (d.data() as any)?.commentCount !== 'number')
+    : [];
+  const counts = new Map<string, number>();
+  for (const group of chunk(missingCount, 20)) {
+    const results = await Promise.all(group.map((d) => liveCommentCount(d.ref)));
+    group.forEach((d, i) => counts.set(d.id, results[i]));
+  }
+
   // A beacon that friends RALLIED for also carries the rallied-in people (rallyUids, written only
   // by extendRallyAudience): they were invited into its chat by a friend of theirs, and a graph
   // change on the owner's side must not lock them back out.
-  const writes: { ref: FirebaseFirestore.DocumentReference; audience: string[] }[] = [
-    ...posts.docs.map((d) => ({ ref: d.ref, audience })),
+  const writes: { ref: FirebaseFirestore.DocumentReference; data: Record<string, unknown> }[] = [
+    ...posts.docs.map((d) => ({
+      ref: d.ref,
+      data: {
+        ...postAudienceFields(d.data(), ownerUid, post),
+        ...(counts.has(d.id) ? { commentCount: counts.get(d.id) } : {}),
+      },
+    })),
     ...beacons.docs.map((d) => {
       const extra: string[] = Array.isArray((d.data() as any)?.rallyUids) ? (d.data() as any).rallyUids : [];
-      return { ref: d.ref, audience: extra.length ? Array.from(new Set([...audience, ...extra])) : audience };
+      return { ref: d.ref, data: { audienceUids: extra.length ? Array.from(new Set([...audience, ...extra])) : audience } };
     }),
-    { ref: db.collection('Profiles').doc(ownerUid), audience },
+    { ref: db.collection('Profiles').doc(ownerUid), data: { audienceUids: audience } },
   ];
 
   let written = 0;
   for (const group of chunk(writes, BATCH_LIMIT)) {
     const batch = db.batch();
     // set/merge rather than update: a Profile doc may not exist yet for a brand-new account.
-    for (const w of group) batch.set(w.ref, { audienceUids: w.audience }, { merge: true });
+    for (const w of group) batch.set(w.ref, w.data, { merge: true });
     await batch.commit();
     written += group.length;
   }
-  return written;
+  return { written, post };
 }
 
 /** Recompute for a set of owners, de-duplicated. */
@@ -200,7 +308,12 @@ export const onPostCreatedStampAudience = onDocumentCreated('Posts/{postId}', as
   const author = String((snap.data() as any)?.author || '');
   if (!author) return;
   try {
-    await snap.ref.update({ audienceUids: await audienceFor(author) });
+    const post = await postAudienceFor(author);
+    // increment(0) creates commentCount when absent without clobbering a comment that raced in.
+    await snap.ref.update({
+      ...postAudienceFields(snap.data(), author, post),
+      ...(post.isPublic ? { commentCount: FieldValue.increment(0) } : {}),
+    });
   } catch (err) {
     logger.error('onPostCreatedStampAudience failed', { postId: event.params.postId, err });
   }
@@ -282,8 +395,11 @@ export const onFriendEdgeCreatedSyncAudience = onDocumentCreated(
   async (event) => {
     const pair = edgeUids(event.data?.data());
     if (pair) {
-      // Funnel stamp: when each side got their first friend (see funnel.ts).
-      await Promise.all(pair.map((u) => markOnce(u, 'firstFriendAt')));
+      // Funnel stamp: when each side got their first friend (see funnel.ts). The Add-Brian edge is
+      // not one: it used to make every new user who tapped that button read as "got a friend".
+      if (event.data?.data()?.via !== 'creator') {
+        await Promise.all(pair.map((u) => markOnce(u, 'firstFriendAt')));
+      }
       await handleEdgeChange(pair, 'friendship added');
     }
   }
@@ -316,5 +432,51 @@ export const onProfileFofToggled = onDocumentUpdated('Profiles/{uid}', async (ev
     logger.info('audience: fof flag toggled', { uid, after, owners: affected.length, docsRestamped: docs });
   } catch (err) {
     logger.error('onProfileFofToggled failed', { uid, err });
+  }
+});
+
+// ── Public profiles and follows ───────────────────────────────────────────────
+
+/**
+ * Going public or private changes this user's own posts (the `public` flag).
+ *
+ * Same load-bearing guard as onProfileFofToggled: restamping writes audienceUids back onto
+ * Profiles, which re-fires this; returning unless the FLAG itself changed stops the loop.
+ */
+export const onProfilePublicToggled = onDocumentUpdated('Profiles/{uid}', async (event) => {
+  const before = (event.data?.before.data() as any)?.publicProfile === true;
+  const after = (event.data?.after.data() as any)?.publicProfile === true;
+  if (before === after) return;
+
+  const uid = event.params.uid;
+  try {
+    const docs = await restampOwner(uid);
+    logger.info('audience: public flag toggled', { uid, after, docsRestamped: docs });
+  } catch (err) {
+    logger.error('onProfilePublicToggled failed', { uid, err });
+  }
+});
+
+/**
+ * Keeps Posts/{id}.commentCount for Search's "Most comments" sort. A comment counts while it exists
+ * and is not soft-deleted. Clients cannot write the field (rules).
+ */
+export const onPostCommentCount = onDocumentWritten('Posts/{postId}/comments/{commentId}', async (event) => {
+  const live = (snap: FirebaseFirestore.DocumentSnapshot | undefined) =>
+    !!snap?.exists && (snap.data() as any)?.deleted !== true;
+  const delta = (live(event.data?.after) ? 1 : 0) - (live(event.data?.before) ? 1 : 0);
+  if (delta === 0) return;
+  try {
+    const ref = db.collection('Posts').doc(event.params.postId);
+    const snap = await ref.get();
+    if (!snap.exists) return;
+    // A post from before the counter existed has no field yet: incrementing would start it at 1
+    // whatever it already had, so it gets a real count the first time instead.
+    if (typeof snap.get('commentCount') !== 'number') await ref.update({ commentCount: await liveCommentCount(ref) });
+    else await ref.update({ commentCount: FieldValue.increment(delta) });
+  } catch (err: any) {
+    // The post was deleted along with its comments: nothing to count.
+    if (err?.code === 5 || err?.code === 'not-found') return;
+    logger.error('onPostCommentCount failed', { postId: event.params.postId, err });
   }
 });

@@ -67,6 +67,16 @@
     <array>
       <string>_expo._tcp</string>
     </array>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Add a beacon to your calendar. BeKin only opens the new event screen and never reads your calendar.</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>Add a beacon to your calendar. BeKin only opens the new event screen and never reads your calendar.</string>
+    <key>NSCalendarsWriteOnlyAccessUsageDescription</key>
+    <string>Add a beacon to your calendar. BeKin only opens the new event screen and never reads your calendar.</string>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>BeKin does not use your reminders. This is required by the calendar feature that adds a beacon to your calendar.</string>
+    <key>NSRemindersUsageDescription</key>
+    <string>BeKin does not use your reminders. This is required by the calendar feature that adds a beacon to your calendar.</string>
     <key>NSContactsUsageDescription</key>
     <string>Pick people to text your beacon to. BeKin only gets the contact you choose, and it stays on your phone.</string>
     <key>NSFaceIDUsageDescription</key>

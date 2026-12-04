@@ -2,7 +2,9 @@
 import { getApps, getApp, initializeApp } from 'firebase-admin/app';
 import { acceptedFriendUids } from './audience.js';
 import { whenLabel, formatTime12, ownerOffsetMin, WEEKDAYS } from './beaconWhen.js';
+import { logActivity } from './activity.js';
 import { markOnce } from './funnel.js';
+import { writeFriendNotice, friendNames, type FriendNoticeKind } from './friendNotice.js';
 import { getFirestore, FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { onDocumentCreated, onDocumentUpdated, onDocumentDeleted } from 'firebase-functions/v2/firestore';
 import { onCall, HttpsError } from 'firebase-functions/v2/https';
@@ -64,7 +66,7 @@ function titleFor(beacon: Beacon): string {
 /** Push body for a beacon: "Friday at 7 PM · Hang out at my place?" */
 function beaconBody(b: Beacon): string {
   // An open time poll has no time yet: invite the vote instead of naming a day.
-  if (b.timePoll?.status === 'open') return `Time TBD, vote in the chat · ${summarize(b)}`;
+  if (b.timePoll?.status === 'open') return `Time TBD, mark the times that work · ${summarize(b)}`;
   const when = whenLabel(b);
   return when ? `${when} · ${summarize(b)}` : summarize(b);
 }
@@ -444,28 +446,152 @@ async function claimFirstFanOut(beaconId: string): Promise<boolean> {
   });
 }
 
-async function fanOutForBeacon(beaconId: string, b: Beacon) {
+// WHO GETS TOLD, AND HOW OFTEN (Brian, 2026-11-30, his last call that night):
+//   "We make a tool. People should be able to use the tool like texts." So the limit is PER FRIEND:
+//   one person can send the same friend MAX_PER_FRIEND_PER_DAY beacon notifications in 24 hours
+//   (a first light, a relight, another day's beacon: all the same). One screw-up, a second
+//   screw-up, and a third try are all allowed; after that this friend hears nothing more today.
+//   Changing who the beacon is for starts fresh for anyone not yet told, and never lets one
+//   friend be told more than the limit by being in several groups.
+//   - No delay for a small audience: people want to do the thing and see it done.
+//   - A light that would tell UNDO_MIN_RECIPIENTS or more friends waits UNDO_WAIT_MS first, so a
+//     stray tap can be undone. Put out inside the wait: nobody is told and nothing is counted.
+//     The wait is stamped on the beacon as notifyAt for the app's countdown.
+//   - Nobody left to tell (everyone at the limit): notifyHeld on the beacon, and the app says so.
+// Counts live in OwnerFanOuts/{uid}.sent = { friendUid: [ms, ...] } (written only here; the owner
+// may read their own, see firestore.rules, so the app can warn before the last one).
+const UNDO_WAIT_MS = 15_000;
+const UNDO_MIN_RECIPIENTS = 5;
+const MAX_PER_FRIEND_PER_DAY = 3;
+const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+function sentInLastDay(d: any): Record<string, number[]> {
+  const cutoff = Date.now() - 24 * 3_600_000;
+  const out: Record<string, number[]> = {};
+  const sent = d?.sent && typeof d.sent === 'object' ? d.sent : {};
+  for (const [uid, times] of Object.entries(sent)) {
+    const recent = (Array.isArray(times) ? times : []).filter((t) => typeof t === 'number' && t > cutoff);
+    if (recent.length) out[uid] = recent as number[];
+  }
+  return out;
+}
+/** Of `uids`, the friends this owner may still notify today (read only, for the wait decision). */
+async function stillNotifiable(ownerUid: string, uids: string[]): Promise<string[]> {
+  const sent = sentInLastDay((await db.collection('OwnerFanOuts').doc(ownerUid).get()).data());
+  return uids.filter((u) => (sent[u]?.length ?? 0) < MAX_PER_FRIEND_PER_DAY);
+}
+/** Counts one notification against each friend still under the limit, atomically (so lights fired
+ *  at the same moment cannot both slip through). Returns who may be told, and the stamp used. */
+async function claimRecipients(ownerUid: string, uids: string[]): Promise<{ allowed: string[]; stamp: number }> {
+  const ref = db.collection('OwnerFanOuts').doc(ownerUid);
+  const stamp = Date.now();
+  const allowed = await db.runTransaction(async (tx) => {
+    const sent = sentInLastDay((await tx.get(ref)).data());
+    const ok = uids.filter((u) => (sent[u]?.length ?? 0) < MAX_PER_FRIEND_PER_DAY);
+    for (const u of ok) sent[u] = [...(sent[u] ?? []), stamp];
+    tx.set(ref, { sent, updatedAt: FieldValue.serverTimestamp() });
+    return ok;
+  });
+  return { allowed, stamp };
+}
+/** Gives a claim back (the push reached nobody after all). */
+async function unclaimRecipients(ownerUid: string, uids: string[], stamp: number): Promise<void> {
+  const ref = db.collection('OwnerFanOuts').doc(ownerUid);
+  try {
+    await db.runTransaction(async (tx) => {
+      const sent = sentInLastDay((await tx.get(ref)).data());
+      for (const u of uids) {
+        const left = (sent[u] ?? []).filter((t) => t !== stamp);
+        if (left.length) sent[u] = left;
+        else delete sent[u];
+      }
+      tx.set(ref, { sent, updatedAt: FieldValue.serverTimestamp() });
+    });
+  } catch (err) {
+    logger.warn('unclaimRecipients failed', { ownerUid, err });
+  }
+}
+
+/** Waits out the forgiveness window. Returns the beacon as it is afterwards, or null if it was put out. */
+async function afterForgiveness(beaconId: string, windowMs: number): Promise<Beacon | null> {
+  let wait = windowMs;
+  const giveUpAt = Date.now() + 500_000; // stay inside the trigger's 540s timeout
+  for (let i = 0; i < 3; i++) {
+    await sleepMs(Math.max(0, Math.min(wait, giveUpAt - Date.now())));
+    const fresh = (await db.collection('Beacons').doc(beaconId).get()).data() as
+      | (Beacon & { litAt?: FirebaseFirestore.Timestamp })
+      | undefined;
+    if (!fresh || fresh.active !== true) return null;
+    // Relit inside the window (off, fix the audience, on again): the wait restarts from that light.
+    const since = Date.now() - (fresh.litAt?.toMillis?.() ?? 0);
+    if (since >= windowMs - 500 || i === 2 || Date.now() >= giveUpAt) return fresh;
+    wait = Math.max(1000, windowMs - since);
+  }
+  return null;
+}
+
+async function fanOutForBeacon(beaconId: string, lit: Beacon) {
+  if (!lit.ownerUid) return;
+  const ref = db.collection('Beacons').doc(beaconId);
+  const audience = await eligibleRecipients(lit.allowedUids, lit.ownerUid, lit.groupIds, lit.friendUids).catch(() => [] as string[]);
+  const open = audience.length ? await stillNotifiable(lit.ownerUid, audience) : [];
+  if (audience.length > 0 && open.length === 0) {
+    await ref.update({ litAt: FieldValue.serverTimestamp(), notifyAt: FieldValue.delete(), notifyHeld: true }).catch(() => {});
+    logger.info('fanOut skipped: every friend is at the daily limit', { beaconId, ownerUid: lit.ownerUid, audience: audience.length });
+    return;
+  }
+  await announceAfterWait(beaconId, lit, open.length >= UNDO_MIN_RECIPIENTS ? UNDO_WAIT_MS : 0);
+}
+
+/** The wait (if any), then the notification. True when it reached people (it counts toward the day). */
+async function announceAfterWait(beaconId: string, lit: Beacon, windowMs: number): Promise<boolean> {
+  const ref = db.collection('Beacons').doc(beaconId);
+  await ref
+    .update({
+      litAt: FieldValue.serverTimestamp(),
+      notifyHeld: FieldValue.delete(),
+      notifyAt: windowMs > 0 ? Timestamp.fromMillis(Date.now() + windowMs) : FieldValue.delete(),
+    })
+    .catch(() => {});
+  const held = await afterForgiveness(beaconId, windowMs);
+  if (!held) {
+    await ref.update({ notifyAt: FieldValue.delete() }).catch(() => {});
+    logger.info('fanOut skipped: put out inside the forgiveness window', { beaconId, ownerUid: lit.ownerUid, windowMs });
+    return false;
+  }
+  const b = held;
   const ownerUid = b.ownerUid;
-  if (!ownerUid) return;
+  if (!ownerUid) return false;
   // A RALLY first opens the original beacon's chat to the rallier's friends (idempotent, so every
   // activation re-asserts it). An invalid rally (not allowed to see the original, or it's over)
   // announces nothing at all.
   let rally: { og: Beacon; ogId: string } | null = null;
   if (b.rallyOf) {
     rally = await extendRallyAudience(beaconId, b);
-    if (!rally) return;
+    if (!rally) return false;
   }
+  // First time this beacon is announced: stamp it (the follow-up nudge reads fannedOutAt). A
+  // relight is announced too, as one of the day's two; it never goes through the claim, which
+  // would arm the old hidden "stoke" (a third way to notify, now retired).
+  const already = !!((await db.collection('BeaconNotices').doc(beaconId).get()).data() as any)?.fannedOutAt;
   let first = false;
-  try {
-    first = await claimFirstFanOut(beaconId);
-  } catch (err) {
-    logger.warn('fanOut claim failed, skipping', { beaconId, err });
-    return;
+  if (!already) {
+    try {
+      first = await claimFirstFanOut(beaconId);
+    } catch (err) {
+      logger.warn('fanOut claim failed, skipping', { beaconId, err });
+      return false;
+    }
   }
-  if (!first) {
-    logger.info('fanOut skipped: relight (stoke armed)', { beaconId, ownerUid });
-    return;
+  // Who is still under the limit, as the beacon stands NOW (the audience may have been fixed
+  // during the wait). Counted before sending; handed back if the push reaches nobody.
+  const audienceNow = await eligibleRecipients(b.allowedUids, ownerUid, b.groupIds, b.friendUids).catch(() => [] as string[]);
+  const claim = await claimRecipients(ownerUid, audienceNow);
+  if (audienceNow.length > 0 && claim.allowed.length === 0) {
+    await ref.update({ notifyHeld: true }).catch(() => {});
+    return false;
   }
+  const only = new Set(claim.allowed);
   const name = await ownerDisplayName(ownerUid, b);
   if (rally) {
     // "Sam is rallying" / "For Maya's beacon · Tonight at 8 PM · Pizza at mine": the plan is the
@@ -476,15 +602,34 @@ async function fanOutForBeacon(beaconId: string, b: Beacon) {
       b,
       name ? `${name} is rallying` : 'A friend is rallying',
       `For ${ogName}'s beacon · ${beaconBody(rally.og)}`,
-      rally.ogId
+      rally.ogId,
+      only
     );
-    return;
+    return true;
   }
-  const reached = await pushBeaconToFriends(beaconId, b, name ? `${name} lit a beacon` : 'A friend lit a beacon', beaconBody(b));
+  const reached = await pushBeaconToFriends(beaconId, b, name ? `${name} lit a beacon` : 'A friend lit a beacon', beaconBody(b), beaconId, only);
+  // Reached nobody (no tokens): that did not use up anyone's count.
+  if (reached === 0 && claim.allowed.length) await unclaimRecipients(ownerUid, claim.allowed, claim.stamp);
   // Funnel stamps (see funnel.ts): the first beacon this person ever lit, and the first one that
   // actually reached somebody. Test-group beacons reach nobody, so only the first stamp lands.
   await markOnce(ownerUid, 'firstBeaconAt');
   if (reached > 0) await markOnce(ownerUid, 'firstBeaconReachedAt', { firstBeaconReach: reached });
+  // Nobody was there to tell (no friends yet, or none with notifications on): that was not the
+  // day's one announcement. Hand the claim back, so relighting after a friend joins does notify
+  // them, and the app stops saying "your friends were notified".
+  else if (first) await releaseFirstFanOut(beaconId);
+  return reached > 0;
+}
+
+async function releaseFirstFanOut(beaconId: string) {
+  try {
+    await Promise.all([
+      db.collection('Beacons').doc(beaconId).update({ lastNotifiedAt: FieldValue.delete() }),
+      db.collection('BeaconNotices').doc(beaconId).set({ fannedOutAt: FieldValue.delete() }, { merge: true }),
+    ]);
+  } catch (err) {
+    logger.warn('releaseFirstFanOut failed', { beaconId, err });
+  }
 }
 
 /**
@@ -546,10 +691,13 @@ async function pushBeaconToFriends(
   title: string,
   body: string,
   /** Which beacon's chat the push opens (a rally opens the original's). Defaults to beaconId. */
-  openId: string = beaconId
+  openId: string = beaconId,
+  /** When given, only these friends are told (the per-friend daily limit, see claimRecipients). */
+  only?: Set<string>
 ): Promise<number> {
   const ownerUid = b.ownerUid;
-  const recipients = await eligibleRecipients(b.allowedUids, ownerUid, b.groupIds, b.friendUids);
+  const everyone = await eligibleRecipients(b.allowedUids, ownerUid, b.groupIds, b.friendUids);
+  const recipients = only ? everyone.filter((u) => only.has(u)) : everyone;
   logger.info('fanOut recipients', {
     beaconId,
     ownerUid,
@@ -613,7 +761,7 @@ async function pushBeaconToFriends(
 // ===== Triggers (v2) =====
 
 // 1) Brand new beacon that starts active
-export const onBeaconCreatedNotify = onDocumentCreated('Beacons/{beaconId}', async (event) => {
+export const onBeaconCreatedNotify = onDocumentCreated({ document: 'Beacons/{beaconId}', timeoutSeconds: 540 }, async (event) => {
   const b = (event.data?.data() as Beacon | undefined) ?? undefined;
   if (!b || b.active !== true) return;
   const beaconId = event.params.beaconId as string;
@@ -621,7 +769,7 @@ export const onBeaconCreatedNotify = onDocumentCreated('Beacons/{beaconId}', asy
 });
 
 // 2) Existing beacon flipping inactive -> active
-export const onBeaconActivatedNotify = onDocumentUpdated('Beacons/{beaconId}', async (event) => {
+export const onBeaconActivatedNotify = onDocumentUpdated({ document: 'Beacons/{beaconId}', timeoutSeconds: 540 }, async (event) => {
   const before = (event.data?.before?.data() as Beacon | undefined) ?? undefined;
   const after = (event.data?.after?.data() as Beacon | undefined) ?? undefined;
   if (!after) return;
@@ -828,6 +976,13 @@ export const onBeaconCommentNotify = onDocumentCreated(
 
     const beaconId = event.params.beaconId as string;
     const messageId = event.params.messageId as string;
+
+    // A web guest's "I'm in" that followed them into the app (redeemInvite's carryGuestRsvp): the
+    // owner was already told when they said it on the web. Mark it announced and stay quiet.
+    if (isRsvp && (msg as any).carried === true) {
+      await claimRsvpPush(beaconId, senderUid, false);
+      return;
+    }
 
     // RSVPs and rallies push ONCE per person per beacon: taking an RSVP back and re-doing it, or
     // un-rallying and rallying again, never re-fires. Going -> rallying is new news and pushes once
@@ -1145,8 +1300,9 @@ export const onBeaconTimeDecided = onDocumentUpdated('Beacons/{beaconId}', async
       return Array.isArray(ids) && ids.some((id: unknown) => typeof id === 'string' && currentIds.has(id));
     })
     .map((d) => d.id);
+  // Web guests ("guest_<public id>", see guestBeacon.ts) vote and RSVP too, but have no device to push to.
   const recipients = Array.from(new Set([...(await getRsvpUids(beaconId)), ...voters])).filter(
-    (u) => u && u !== ownerUid
+    (u) => u && u !== ownerUid && !u.startsWith('guest_')
   );
   if (!recipients.length) return;
   const unblocked = (
@@ -1158,7 +1314,7 @@ export const onBeaconTimeDecided = onDocumentUpdated('Beacons/{beaconId}', async
   await pushToUsers(
     unblocked,
     {
-      title: `${name} picked a time`,
+      title: `${name} locked in a time`,
       body: `${when || whenLabel(after)} · ${summarize(after)}`,
       data: { type: 'beacon', beaconId, ownerUid },
     },
@@ -1207,6 +1363,118 @@ export const stokeBeacon = onCall({ enforceAppCheck: true }, async (req) => {
   );
   logger.info('stokeBeacon sent', { beaconId, recipients: sent });
   return { ok: true };
+});
+
+// ===== 4d) Reminders and the follow-up nudge (the bell in the beacon chat) =====
+//
+// REMINDER: anyone in a beacon can ask to be reminded of it at a time they pick. The app writes
+// BeaconReminders/{beaconId}_{uid} = { beaconId, uid, dueAt } (rules: your own doc only) and this
+// processor pushes it to that one person when it comes due, if the beacon is still on.
+//
+// NUDGE: once a beacon has been lit for a day, its owner can send ONE follow-up push to the friends
+// who were told about it and have not answered, with an optional message, and then not again for
+// another day. The app shows exactly who it goes to first (dryRun). The 24h clocks live on the
+// server-only BeaconNotices doc, so a modified client can't nudge early or twice.
+
+const DAY_MS = 24 * 3_600_000;
+
+export const processBeaconReminders = onSchedule('every 2 minutes', async () => {
+  const due = await db.collection('BeaconReminders').where('dueAt', '<=', Timestamp.now()).limit(200).get();
+  for (const d of due.docs) {
+    try {
+      const r = d.data() as { beaconId?: string; uid?: string; dueAt?: FirebaseFirestore.Timestamp };
+      await d.ref.delete(); // first, so a failed send can never loop
+      const beaconId = String(r.beaconId || '');
+      const uid = String(r.uid || '');
+      if (!beaconId || !uid) continue;
+      if (Date.now() - (r.dueAt?.toMillis?.() ?? 0) > 3 * 3_600_000) continue; // long overdue: stale
+      const b = (await db.collection('Beacons').doc(beaconId).get()).data() as (Beacon & { audienceUids?: string[] }) | undefined;
+      if (!b || b.active !== true) continue;
+      const expMs = b.expiresAt?.toMillis?.() ?? 0;
+      if (expMs && expMs < Date.now()) continue;
+      const mine = b.ownerUid === uid;
+      if (!mine && !(Array.isArray(b.audienceUids) && b.audienceUids.includes(uid))) continue;
+      if (!mine && (await eitherBlocked(uid, b.ownerUid))) continue;
+      const name = (await ownerDisplayName(b.ownerUid, b)) || 'A friend';
+      await pushToUsers(
+        [uid],
+        {
+          title: mine ? 'Reminder: your beacon' : `Reminder: ${name}'s beacon`,
+          body: beaconBody(b),
+          data: { type: 'beacon', beaconId: b.rallyOf || beaconId, ownerUid: b.ownerUid },
+        },
+        { friendUid: b.ownerUid, beaconId }
+      );
+    } catch (err) {
+      logger.error('processBeaconReminders failed', { id: d.id, err });
+    }
+  }
+});
+
+export const nudgeBeacon = onCall({ enforceAppCheck: true }, async (req) => {
+  const uid = req.auth?.uid;
+  if (!uid) throw new HttpsError('unauthenticated', 'Sign in first.');
+  const beaconId = String(req.data?.beaconId || '');
+  const message = String(req.data?.message || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+  const dryRun = req.data?.dryRun === true;
+  if (!beaconId) throw new HttpsError('invalid-argument', 'Missing beacon.');
+
+  const ref = db.collection('Beacons').doc(beaconId);
+  const noticeRef = db.collection('BeaconNotices').doc(beaconId);
+  const [snap, noticeSnap] = await Promise.all([ref.get(), noticeRef.get()]);
+  const b = snap.data() as (Beacon & { lastNotifiedAt?: FirebaseFirestore.Timestamp }) | undefined;
+  if (!b || b.ownerUid !== uid) throw new HttpsError('permission-denied', 'Not your beacon.');
+  const expMs = b.expiresAt?.toMillis?.() ?? 0;
+  if (b.active !== true || (expMs && expMs < Date.now())) throw new HttpsError('failed-precondition', 'Your beacon is out.');
+  if (b.rallyOf) throw new HttpsError('failed-precondition', 'A rally has no follow-up.');
+
+  const n = (noticeSnap.data() as any) ?? {};
+  // "Lit" = when friends were first told. Never told (nobody to tell at the time): nothing to follow up on yet.
+  // Only the server's own record counts (BeaconNotices is server-only). lastNotifiedAt lives on the
+  // owner-writable beacon doc, so trusting it let a modified client backdate "told" and push at once.
+  const toldMs: number = n.fannedOutAt?.toMillis?.() ?? 0;
+  const nudgedMs: number = n.nudgedAt?.toMillis?.() ?? 0;
+  const availableAt = toldMs ? Math.max(toldMs + DAY_MS, nudgedMs ? nudgedMs + DAY_MS : 0) : 0;
+
+  const [eligible, answered] = await Promise.all([
+    eligibleRecipients(b.allowedUids, uid, b.groupIds, b.friendUids),
+    getRsvpUids(beaconId),
+  ]);
+  const said = new Set(answered);
+  const recipients = eligible.filter((u) => !said.has(u));
+  const profs = recipients.length ? await db.getAll(...recipients.map((u) => db.collection('Profiles').doc(u))) : [];
+  const names = profs.map((p) => {
+    const d = (p.data() as any) ?? {};
+    return String(d.displayName || d.username || 'A friend').trim();
+  });
+
+  if (dryRun) return { ok: true, told: toldMs > 0, availableAt, names };
+  if (!toldMs) throw new HttpsError('failed-precondition', 'Nobody has been told about this beacon yet.');
+  if (Date.now() < availableAt) throw new HttpsError('failed-precondition', 'Too soon for a follow-up.');
+  if (!recipients.length) throw new HttpsError('failed-precondition', 'Everyone has answered.');
+
+  // Claim the day's nudge in a transaction so a double tap can't send two.
+  const claimed = await db.runTransaction(async (tx) => {
+    const cur = ((await tx.get(noticeRef)).data() as any) ?? {};
+    const last: number = cur.nudgedAt?.toMillis?.() ?? 0;
+    if (last && Date.now() - last < DAY_MS) return false;
+    tx.set(noticeRef, { ownerUid: uid, nudgedAt: FieldValue.serverTimestamp() }, { merge: true });
+    return true;
+  });
+  if (!claimed) throw new HttpsError('failed-precondition', 'Too soon for a follow-up.');
+
+  const name = await ownerDisplayName(uid, b);
+  await pushToUsers(
+    recipients,
+    {
+      title: name ? `${name}'s beacon is still on` : "A friend's beacon is still on",
+      body: message ? `${whenLabel(b) ? `${whenLabel(b)} · ` : ''}${message}` : beaconBody(b),
+      data: { type: 'beacon', beaconId, ownerUid: uid },
+    },
+    { friendUid: uid, beaconId }
+  );
+  logger.info('nudgeBeacon sent', { beaconId, recipients: recipients.length });
+  return { ok: true, sent: recipients.length, availableAt: Date.now() + DAY_MS };
 });
 
 // ===== 5) Post comment notifications =====
@@ -1271,6 +1539,30 @@ export const onPostCommentNotify = onDocumentCreated(
       })
     );
 
+    // The in-app activity list (activity.ts): the post's owner and its earlier commenters see the
+    // comment there whether or not they take a PUSH for it. Silenced posts and blocks still apply.
+    {
+      const who = comment.authorName || 'Someone';
+      const inApp = [ownerUid && ownerUid !== authorUid ? ownerUid : '', ...commenterCandidates].filter(Boolean) as string[];
+      await Promise.all(
+        inApp.map(async (uid) => {
+          if (uid !== ownerUid && (await hasSilencedPost(uid, postId))) return;
+          if (await eitherBlocked(uid, authorUid)) return;
+          await logActivity(
+            uid,
+            {
+              type: 'post_comment',
+              title: uid === ownerUid ? `${who} commented on your post` : `${who} also commented`,
+              body: (comment.text || '').toString().slice(0, 200),
+              data: { postId, commentId },
+              actorUid: authorUid,
+            },
+            `c_${commentId}`
+          );
+        })
+      );
+    }
+
     if (recipients.length === 0) return;
 
     // Drop any recipient blocked in either direction relative to the comment author.
@@ -1330,6 +1622,9 @@ export const onPostCreatedNotify = onDocumentCreated('Posts/{postId}', async (ev
 
   const authorUid: string | undefined = postData.author || postData.authorUid;
   if (!authorUid) return;
+  // A complaint its author kept to "My profile only" is not announced: the push would carry its
+  // words to friends and open a feed it is filtered out of.
+  if (postData.feedHidden === true) return;
 
   const postId = event.params.postId as string;
 
@@ -1520,6 +1815,13 @@ export const onUserBlocked = onDocumentCreated(
       //    one left behind is standing consent the blocked party can use to rebuild the edge.
       await clearFriendRequestsBetween(ownerUid, blockedUid);
 
+      // 5) Drop follows in both directions (public profiles). Their delete trigger recomputes the
+      //    followed person's post audience.
+      await Promise.all([
+        db.collection('Follows').doc(`${ownerUid}_${blockedUid}`).delete(),
+        db.collection('Follows').doc(`${blockedUid}_${ownerUid}`).delete(),
+      ]);
+
       logger.info('onUserBlocked: cleanup complete', {
         ownerUid,
         blockedUid,
@@ -1568,6 +1870,12 @@ export const onFriendRequestCreated = onDocumentCreated(
       } catch {}
     }
     if (!senderName) senderName = 'Someone';
+
+    await logActivity(
+      receiverUid,
+      { type: 'friend', title: `${senderName} wants to be friends`, actorUid: senderUid },
+      `friend_request_${senderUid}`
+    );
 
     const tokens = await getAllExpoTokens(receiverUid);
     if (tokens.length === 0) return;
@@ -1763,13 +2071,22 @@ export const addFriendMutual = onCall({ enforceAppCheck: true }, async (req) => 
     const targetUsername =
       cleanUsername((tgtP.data() as any)?.username) || cleanUsername((tgtU.data() as any)?.username);
 
-    tx.set(edgeRef, { uids: [meUid, resolvedTarget], state: 'accepted', createdAt: now, updatedAt: now }, { merge: true });
+    // `via: 'creator'` marks this as the Add-Brian edge, not a friend the user brought or found.
+    // The app keeps treating such a user as still needing their own people (the "add a friend"
+    // setup item stays open, a lit beacon still offers to be shared out), and the funnel does not
+    // count it as a first friend (audience.ts). `starter` is the same mark on the user's own friend
+    // doc; the creator's side stays an ordinary friend.
+    tx.set(
+      edgeRef,
+      { uids: [meUid, resolvedTarget], state: 'accepted', via: 'creator', creatorUid: resolvedTarget, createdAt: now, updatedAt: now },
+      { merge: true }
+    );
     // Deliberately NO notify default here: this is the Add-Brian first-friend path, and a new
     // user should not be signed up for the creator's beacon pings (nor Brian for thousands of
     // first-friend users'). Every OTHER way a friendship forms defaults notify ON.
     tx.set(
       db.collection('users').doc(meUid).collection('friends').doc(resolvedTarget),
-      { uid: resolvedTarget, username: targetUsername, status: 'accepted', acceptedAt: now },
+      { uid: resolvedTarget, username: targetUsername, status: 'accepted', acceptedAt: now, starter: true },
       { merge: true }
     );
     tx.set(
@@ -1816,6 +2133,62 @@ export const onFriendRequestAccepted = onDocumentUpdated('FriendRequests/{id}', 
     db.collection('users').doc(b).collection('friends').doc(a).set({ uid: a, notify: true, updatedAt: now }, { merge: true }),
   ]);
   logger.info('onFriendRequestAccepted: defaulted notify on', { a, b });
+  // The sender (a) hears that the receiver (b) said yes.
+  await writeFriendNotice(a, b, 'accepted');
+});
+
+/**
+ * A friend notice landed (see friendNotice.ts): fill in the friend's name for the in-app
+ * celebration, and push. Always sent, like friend requests: it is rare, and it is about the
+ * person's own invite or request. Blocks are already ruled out by the paths that write a notice.
+ */
+export const onFriendNoticeCreated = onDocumentCreated('users/{uid}/friendNotices/{friendUid}', async (event) => {
+  const toUid = String(event.params.uid);
+  const friendUid = String(event.params.friendUid);
+  const rawKind = (event.data?.data() as any)?.kind;
+  const kind: FriendNoticeKind =
+    rawKind === 'accepted' || rawKind === 'group' || rawKind === 'linked' ? rawKind : 'joined';
+  if (await eitherBlocked(toUid, friendUid)) {
+    await event.data?.ref.delete().catch(() => {});
+    return;
+  }
+  const { name, username } = await friendNames(friendUid);
+  if (name) await event.data?.ref.set({ name, username }, { merge: true }).catch(() => {});
+  const who = name || 'Your friend';
+  const msg =
+    kind === 'accepted'
+      ? { title: `${who} accepted your friend request`, body: "You're connected. Light a beacon and they'll see it." }
+      : kind === 'group'
+      ? { title: `You and ${who} are connected`, body: "You came in through the same invite. Light a beacon and they'll see it." }
+      : kind === 'linked'
+      ? { title: `${who} used your friend link`, body: "You're connected. Light a beacon and they'll see it." }
+      : { title: `${who} joined BeKin`, body: "They used your link, so you're connected. Light a beacon and they'll see it." };
+  await logActivity(toUid, { type: 'friend', title: msg.title, data: username ? { username } : {}, actorUid: friendUid }, `friend_${kind}_${friendUid}`);
+  logger.info('friendNotice notify', { toUid, friendUid, kind });
+  await pushToUsers([toUid], { ...msg, data: { type: 'friend_joined', friendUid, kind } }, { friendUid, beaconId: `notice_${kind}` });
+});
+
+/**
+ * New follower push. Off unless the followed person turned on "New followers" in Settings
+ * (Profiles/{uid}.followNotify). The in-app entry is written either way by onFollowCreatedActivity
+ * (activity.ts); tapping the push opens that list (data.type 'follow', routed in app/_layout.tsx).
+ */
+export const onFollowCreatedPush = onDocumentCreated('Follows/{followId}', async (event) => {
+  const d = (event.data?.data() as any) ?? {};
+  const followerUid = typeof d.followerUid === 'string' ? d.followerUid : '';
+  const followeeUid = typeof d.followeeUid === 'string' ? d.followeeUid : '';
+  if (!followerUid || !followeeUid || followerUid === followeeUid) return;
+  const followee = ((await db.collection('Profiles').doc(followeeUid).get()).data() as any) ?? {};
+  if (followee.followNotify !== true) return;
+  if (await eitherBlocked(followeeUid, followerUid)) return;
+  const prof = ((await db.collection('Profiles').doc(followerUid).get()).data() as any) ?? {};
+  const name = String(prof.displayName || prof.username || 'Someone').trim();
+  logger.info('follow notify', { followerUid, followeeUid });
+  await pushToUsers(
+    [followeeUid],
+    { title: `${name} followed you`, body: '', data: { type: 'follow', followerUid } },
+    { friendUid: followerUid, beaconId: 'follow' }
+  );
 });
 
 // Keep callable exports (ESM requires .js suffix)
@@ -1828,9 +2201,9 @@ export { dailyBonusAccrual } from './dailyBonusAccrual.js';
 export { ensureInviteCode, redeemInvite } from './redeemInvite.js';
 export { recordInviteVisit, claimInviteVisit } from './deferredInvite.js';
 export { assignDefaultUsername } from './username.js';
-export { ensureBeaconShare, invitePreview, guestRsvp, guestChat } from './guestBeacon.js';
+export { ensureBeaconShare, ensureGroupInvite, invitePreview, guestRsvp, guestChat, guestVote } from './guestBeacon.js';
 export { getFriendsOfFriends } from './friendsOfFriends.js';
-export { ucsAnalyze, ucsName, ucsSubmit } from './ucs.js';
+export { ucsAnalyze, ucsName, ucsSubmit, ucsDelete } from './ucs.js';
 export { fetchLinkPreview } from './fetchLinkPreview.js';
 // Username -> uid for add-friend / unblock, now that Profiles are audience-scoped and a client can
 // no longer query a stranger's profile. Returns uid + display name only.
@@ -1845,4 +2218,12 @@ export {
   onFriendEdgeCreatedSyncAudience,
   onFriendEdgeDeletedSyncAudience,
   onProfileFofToggled,
+  onProfilePublicToggled,
+  onPostCommentCount,
 } from './audience.js';
+// Search tab: top posts ranking, text tokens, follower counts (see search.ts).
+export { onPostWrittenSearchFields, onFollowWrittenCount, onProfileWrittenSearchFields } from './search.js';
+// Outside links: read-only JSON for the public post and profile web pages (see publicPages.ts).
+export { publicPost, publicProfile } from './publicPages.js';
+// The in-app activity list (the bell on Home): see activity.ts.
+export { onFollowCreatedActivity } from './activity.js';

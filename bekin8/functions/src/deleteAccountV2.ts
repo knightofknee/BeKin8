@@ -1,9 +1,10 @@
 // functions/src/deleteAccountV2.ts
 import { getApps, getApp, initializeApp } from 'firebase-admin/app';
-import { getFirestore } from 'firebase-admin/firestore';
+import { getFirestore, FieldValue } from 'firebase-admin/firestore';
 import { getAuth } from 'firebase-admin/auth';
 import { onCall } from 'firebase-functions/v2/https';
 import { logger } from 'firebase-functions';
+import { eraseUcsFootprint, UCS_SECRETS } from './ucs.js';
 
 // Safe init (modular Admin v12)
 const app = getApps().length ? getApp() : initializeApp();
@@ -112,13 +113,69 @@ async function removeUidFromFriendsArray(ownerUid: string, uidToRemove: string):
   }
 }
 
+/** Drop uid from the memberUids of every invite group (BeaconShares) it joined. Returns true on success. */
+async function removeUidFromShareGroups(uid: string, pageSize = 300): Promise<boolean> {
+  try {
+    while (true) {
+      const snap = await db.collection('BeaconShares').where('memberUids', 'array-contains', uid).limit(pageSize).get();
+      if (snap.empty) break;
+      const batch = db.batch();
+      snap.docs.forEach((d) => batch.update(d.ref, { memberUids: FieldValue.arrayRemove(uid) }));
+      await batch.commit();
+      if (snap.size < pageSize) break;
+    }
+    return true;
+  } catch (e) {
+    logger.error(`Failed removing ${uid} from BeaconShares.memberUids`, e);
+    return false;
+  }
+}
+
+/**
+ * Delete this user's time votes in OTHER people's beacons (Beacons/{id}/TimeVotes/{uid}, see
+ * lib/timePoll.ts: keyed by the voter's uid, which is also its `uid` field).
+ * Two passes, since either can miss on its own:
+ *   - by doc id, in every beacon whose audience still holds the uid (needs no extra index)
+ *   - a collection-group sweep on `uid`, which also catches beacons they have since left the
+ *     audience of. It needs the TimeVotes.uid COLLECTION_GROUP field override in
+ *     firestore.indexes.json; until that is deployed it fails and is only logged.
+ * Returns true when at least the first pass went through.
+ */
+async function deleteTimeVotes(uid: string, pageSize = 300): Promise<boolean> {
+  let ok = true;
+  try {
+    const beacons = await db.collection('Beacons').where('audienceUids', 'array-contains', uid).get();
+    for (let i = 0; i < beacons.docs.length; i += pageSize) {
+      const batch = db.batch();
+      beacons.docs.slice(i, i + pageSize).forEach((b) => batch.delete(b.ref.collection('TimeVotes').doc(uid)));
+      await batch.commit();
+    }
+  } catch (e) {
+    logger.error(`Failed deleting TimeVotes by audience for ${uid}`, e);
+    ok = false;
+  }
+  try {
+    while (true) {
+      const snap = await db.collectionGroup('TimeVotes').where('uid', '==', uid).limit(pageSize).get();
+      if (snap.empty) break;
+      const batch = db.batch();
+      snap.docs.forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+      if (snap.size < pageSize) break;
+    }
+  } catch (e) {
+    logger.warn(`TimeVotes collection-group sweep failed for ${uid} (is the TimeVotes.uid index deployed?)`, e);
+  }
+  return ok;
+}
+
 /**
  * Callable: deletes the caller's data + Auth user.
  * Auth required. PII (posts, comments, chat messages, profile, friend graph) is erased
  * before the Auth user is deleted. Aggregates failures and returns ok:false if any
  * critical step failed so the client can surface a retry.
  */
-export const deleteAccountDataV2 = onCall({ enforceAppCheck: true, timeoutSeconds: 300 }, async (req) => {
+export const deleteAccountDataV2 = onCall({ enforceAppCheck: true, timeoutSeconds: 300, secrets: UCS_SECRETS }, async (req) => {
   const uid = req.auth?.uid;
   if (!uid) {
     return { ok: false, error: 'UNAUTHENTICATED', message: 'Sign in required.' };
@@ -146,11 +203,18 @@ export const deleteAccountDataV2 = onCall({ enforceAppCheck: true, timeoutSecond
     failures.push('read-friends');
   }
 
-  let inviteCode: string | null = null;
+  // The code lives on users/{uid}.inviteCode (ensureInviteCode in redeemInvite.ts); a legacy copy
+  // may still sit on Profiles. Read both now: both docs are deleted further down.
+  const inviteCodes = new Set<string>();
   try {
-    const prof = await db.collection('Profiles').doc(uid).get();
-    const c = prof.exists ? (prof.data() as any)?.inviteCode : null;
-    if (typeof c === 'string' && c) inviteCode = c;
+    const [userDoc, prof] = await Promise.all([
+      db.collection('users').doc(uid).get(),
+      db.collection('Profiles').doc(uid).get(),
+    ]);
+    for (const c of [(userDoc.data() as any)?.inviteCode, (prof.data() as any)?.inviteCode]) {
+      // No "/" so a stray value can never turn into a path into another collection.
+      if (typeof c === 'string' && c && !c.includes('/')) inviteCodes.add(c);
+    }
   } catch (e) {
     logger.error('Failed reading invite code for cleanup', e);
   }
@@ -165,7 +229,13 @@ export const deleteAccountDataV2 = onCall({ enforceAppCheck: true, timeoutSecond
   // RSVP "im-in" system chat messages carry actorUid/actorName (no authorUid), so sweep those too,
   // else the deleted user's uid + display name linger in other users' beacon chats.
   record('chatMessages-actor', await deleteByCollectionGroup('ChatMessages', 'actorUid', '==', uid));
+  // Time votes cast in other people's beacons name the voter (uid + name).
+  record('timeVotes', await deleteTimeVotes(uid));
   record('beacons', await deleteByQuery('Beacons', 'ownerUid', '==', uid));
+  // Share links and group invites they made, and their membership of anyone else's invite group.
+  record('beaconShares-owned', await deleteByQuery('BeaconShares', 'ownerUid', '==', uid));
+  record('beaconShares-member', await removeUidFromShareGroups(uid));
+  record('beaconReminders', await deleteByQuery('BeaconReminders', 'uid', '==', uid));
 
   // 2) Reverse friend denorms: for each friend, drop users/{friendUid}/friends/{uid}
   //    and the uid's entry in Friends/{friendUid}.friends.
@@ -179,13 +249,26 @@ export const deleteAccountDataV2 = onCall({ enforceAppCheck: true, timeoutSecond
   record('friendRequests-sender', await deleteByQuery('FriendRequests', 'senderUid', '==', uid));
   record('friendRequests-receiver', await deleteByQuery('FriendRequests', 'receiverUid', '==', uid));
   record('friendEdges', await deleteByQuery('FriendEdges', 'uids', 'array-contains', uid));
+  // Follows in both directions (public profiles).
+  record('follows-out', await deleteByQuery('Follows', 'followerUid', '==', uid));
+  record('follows-in', await deleteByQuery('Follows', 'followeeUid', '==', uid));
   record('friendGroups', await deleteByQuery('FriendGroups', 'ownerUid', '==', uid));
 
   // 4) Per-user subtree (new + legacy). ChatMessages under the user's own (now deleted)
   //    Beacons are already gone via the collectionGroup sweep; deleting the Beacons docs
   //    above leaves no dangling parent for those. Sweep the user's own subcollections.
   const userRoot = `users/${uid}`;
-  const userSubcols = ['friends', 'friendSubscriptions', 'pushTokens', 'blocks', 'silencedPosts'];
+  // Complaints first: each one is withdrawn from the Universal Complaint System (deleting an
+  // account erases what it filed there too), then the link to the anonymous name goes. Logged
+  // only, never a reported failure: the login is deleted below either way, so "try again" would
+  // be a promise the person cannot act on. The BeKin-side records are removed just below.
+  try {
+    const ucs = await eraseUcsFootprint(uid);
+    if (ucs.failed > 0) logger.error('deleteAccount: complaints left on UCS', { uid, ...ucs });
+  } catch (err) {
+    logger.error('deleteAccount: UCS cleanup failed', { uid, err });
+  }
+  const userSubcols = ['friends', 'friendSubscriptions', 'pushTokens', 'blocks', 'silencedPosts', 'complaints', 'friendNotices', 'activity'];
   for (const sc of userSubcols) {
     record(`user-subcol:${sc}`, await deleteSubcollectionDocs(userRoot, sc));
   }
@@ -194,14 +277,21 @@ export const deleteAccountDataV2 = onCall({ enforceAppCheck: true, timeoutSecond
   // 5) Top-level docs owned by user + invite code cleanup.
   record('profile', await deleteDocIfExists(`Profiles/${uid}`));
   record('friends-doc', await deleteDocIfExists(`Friends/${uid}`));
-  if (inviteCode) {
+  for (const inviteCode of inviteCodes) {
     record('invite-code-doc', await deleteDocIfExists(`Invites/${inviteCode}`));
-    // The Profiles doc (which held inviteCode) is deleted at step 5 above, so there is nothing left
-    // to clear. Do NOT set(..., {merge:true}) here: on a non-existent doc that RESURRECTS an empty
-    // Profiles/{uid}, leaving a ghost profile for a deleted account.
   }
+  // Any code that maps to this uid, whatever the user docs said: a live Invites doc would keep
+  // resolving a friend link to a deleted account.
+  record('invite-code-query', await deleteByQuery('Invites', 'uid', '==', uid));
+  // Release the username reservation(s) (Usernames/{lower} = { uid, ... }, see username.ts), so the
+  // name is free again and no doc keeps pointing at the deleted uid.
+  record('usernames', await deleteByQuery('Usernames', 'uid', '==', uid));
+  // The user and Profiles docs (which held inviteCode) are deleted above, so there is nothing left
+  // to clear on them. Do NOT set(..., {merge:true}) here: on a non-existent doc that RESURRECTS an
+  // empty Profiles/{uid}, leaving a ghost profile for a deleted account.
 
   // 6) Legacy + ticket cleanup (non-critical: no PII, safe to retry later).
+  record('ownerFanOuts', await deleteDocIfExists(`OwnerFanOuts/${uid}`), false);
   record('legacy-pushtokens-doc', await deleteDocIfExists(`PushTokens/${uid}`), false);
   record('legacy-pushtokens-query', await deleteByQuery('PushTokens', 'uid', '==', uid), false);
   record('expoTickets', await deleteByQuery('expoPushTickets', 'subscriberUid', '==', uid), false);

@@ -14,6 +14,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import { INVITE_WEB_BASE, prefetchMyInviteCode } from "./inviteLink";
 import { formatTimeHHmmDisplay } from "./beaconTime";
+import { optionLabel, sortOptions, type TimeOption } from "./timePoll";
 
 export type ShareableBeacon = {
   id: string;
@@ -21,6 +22,9 @@ export type ShareableBeacon = {
   startAt: Date;
   timeHHmm?: string | null;
   message?: string | null;
+  /** An OPEN time vote's options. With these the beacon has no day or time yet, and the text says
+   *  so and points at the link, where people can vote without the app. */
+  pollOptions?: TimeOption[] | null;
 };
 
 // ---- link ----
@@ -46,6 +50,21 @@ export async function getBeaconShareUrl(uid: string, beaconId: string): Promise<
   }
 }
 
+/** A fresh group-invite link (no beacon): everyone who joins through it is connected to each other. */
+export async function getGroupInviteUrl(uid: string): Promise<string | null> {
+  try {
+    const [code, res] = await Promise.all([
+      prefetchMyInviteCode(uid),
+      httpsCallable(getFunctions(), "ensureGroupInvite")({}),
+    ]);
+    const token = String((res.data as any)?.token ?? "");
+    if (!code || !/^[a-z0-9]{16}$/.test(token)) return null;
+    return `${INVITE_WEB_BASE}/${code}?b=${token}`;
+  } catch {
+    return null;
+  }
+}
+
 // ---- description ----
 
 const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -61,31 +80,50 @@ export function beaconWhen(b: Pick<ShareableBeacon, "startAt" | "timeHHmm">, now
   return time ? `${day} at ${time}` : day;
 }
 
-/** One descriptive line about the beacon. Third person: it describes, it does not speak for anyone. */
-export function describeBeacon(b: ShareableBeacon): string {
-  const who = b.ownerName.trim() || "A friend";
-  const note = (b.message || "").trim();
-  return `${who} lit a beacon on BeKin: ${beaconWhen(b)}.${note ? ` "${note}"` : ""}`;
+/** For the person who will NOT download anything: said first, right above the link. */
+export const WEB_LINE = "RSVP and chat here, no download needed:";
+/** For the person who wants more (Brian's wording, 2026-11-30, pointed at the link 2026-12-01). Comes after the link. The same
+ *  link's page has the store buttons, and an install through it opens this beacon's chat. */
+export const BEKIN_LINE = "Through the link above, you can also download the BeKin app for a streamlined experience and control of your notifications.";
+
+/** "today", "tonight at 8 PM", "tomorrow", "Friday at 7:30 PM": beaconWhen, mid-sentence. */
+function whenInline(b: Pick<ShareableBeacon, "startAt" | "timeHHmm">): string {
+  return beaconWhen(b).replace(/^(Today|Tonight|Tomorrow)/, (w) => w.toLowerCase());
 }
 
 /**
- * The group text, in three parts that each say whose words they are:
- *   1. the beacon: who lit it and when (third person), then what its owner wrote in the app,
- *      labelled "Description";
- *   2. BeKin's own line and the link. Unlabelled on purpose (Brian: the line rhymes and sets
- *      itself apart; extra words are what get us in trouble);
- *   3. anything the sender chose to add, under their own name.
+ * The beacon in one line, third person: who lit it, for when, and what its owner wrote.
+ *   "Alex lit a beacon for today at 7 PM: Hang out at my place?"
+ * With an open time vote there is no "when" yet (the beacon's own day is only the first option),
+ * so it lists the options and says the link takes a vote.
+ */
+export function beaconHeadline(b: ShareableBeacon): string {
+  const who = b.ownerName.trim() || "A friend";
+  const note = (b.message || "").trim();
+  const options = b.pollOptions?.length ? sortOptions(b.pollOptions) : null;
+  if (options) {
+    return `${who} lit a beacon${note ? `: ${note}` : "."}\nThe time is open (${options.map(optionLabel).join(", ")}). Mark the times that work at the link.`;
+  }
+  return `${who} lit a beacon for ${whenInline(b)}${note ? `: ${note}` : "."}`;
+}
+
+/** One descriptive line about the beacon (the system share sheet's text). */
+export function describeBeacon(b: ShareableBeacon): string {
+  return beaconHeadline(b);
+}
+
+/**
+ * Everything that goes out, by text or through the share sheet. One link serves both readers:
+ *   1. what the sender typed, if anything, as it is (it is their own text message);
+ *   2. the beacon: who lit it, for when, and what its owner wrote in the app (third person);
+ *   3. for someone who won't download: RSVP and chat on the web, then the link;
+ *   4. for someone who wants more: the app.
  * Nothing here is written as if the sender said it, except the part they typed.
  */
 export function composeBeaconText(b: ShareableBeacon, url: string, note?: string): string {
-  const who = b.ownerName.trim() || "A friend";
-  const desc = (b.message || "").trim();
   const mine = (note || "").trim();
-  const parts = [
-    `${who} lit a beacon on BeKin: ${beaconWhen(b)}.` + (desc ? `\nDescription: ${desc}` : ""),
-    `Download the app to avoid group chat\n${url}`,
-  ];
-  if (mine) parts.push(`${who}: ${mine}`);
+  const parts = [beaconHeadline(b), `${WEB_LINE}\n${url}`, BEKIN_LINE];
+  if (mine) parts.unshift(mine);
   return parts.join("\n\n");
 }
 
@@ -139,6 +177,23 @@ export async function pickTextFriend(): Promise<PickResult> {
   }
 }
 
+/**
+ * Add one person from the system contact picker to the list (the app only ever receives the
+ * contacts actually chosen). `onChange` gets the new list (new people arrive switched on).
+ * Returns why it stopped when that is worth telling the user.
+ */
+export async function pickTextFriends(
+  current: TextFriend[],
+  onChange: (next: TextFriend[]) => void
+): Promise<"done" | "no-phone" | "denied" | "unavailable"> {
+  // One person per tap. The picker used to reopen after every pick, but it gave no sign the pick
+  // had landed and "Cancel" meant "done", which read as a failure.
+  const res = await pickTextFriend();
+  if (!res.ok) return res.reason === "cancelled" ? "done" : res.reason;
+  onChange([...current.filter((f) => f.id !== res.friend.id), res.friend]);
+  return "done";
+}
+
 // ---- sending ----
 
 /** Opens the Messages composer addressed to `phones` with the text filled in. The person still
@@ -155,23 +210,21 @@ export async function textBeacon(phones: string[], body: string): Promise<"sent"
   }
 }
 
-/** The system share sheet with the description and the link. */
-export async function shareBeaconLink(description: string, url: string): Promise<boolean> {
+/** The system share sheet with the whole text (composeBeaconText: the link is inside it, between
+ *  the web line and the app line, so it is not passed separately). */
+export async function shareBeaconLink(text: string): Promise<boolean> {
   try {
     if (Platform.OS === "web") {
       const nav: any = typeof navigator !== "undefined" ? navigator : null;
       if (nav?.share) {
-        await nav.share({ text: description, url });
+        await nav.share({ text });
         return true;
       }
       const Clipboard = await import("expo-clipboard");
-      await Clipboard.setStringAsync(`${description}\n${url}`);
+      await Clipboard.setStringAsync(text);
       return true;
     }
-    const res =
-      Platform.OS === "ios"
-        ? await Share.share({ message: description, url })
-        : await Share.share({ message: `${description}\n${url}` });
+    const res = await Share.share({ message: text });
     return res.action !== Share.dismissedAction;
   } catch {
     return false;

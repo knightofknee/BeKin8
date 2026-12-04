@@ -1,9 +1,9 @@
 // app/create-post.tsx
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ComplaintPanel, ComplaintReview } from '../components/ucs/ComplaintMode';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ComplaintPanel, ComplaintReview, ComplaintSwitchRow } from '../components/ucs/ComplaintMode';
 import { Celebration } from '../components/ucs/Rudy';
 import { MIN_WORDS, readComplaint } from '../lib/ucs/read';
-import { makeNameShuffler, ucsAnalyze, ucsName, ucsSubmit, type Analysis, type ComplaintVisibility } from '../lib/ucs/api';
+import { makeNameShuffler, ucsAnalyze, ucsName, ucsSubmit, type Analysis, type ComplaintVisibility, type Submitted } from '../lib/ucs/api';
 import {
   Switch,
   View,
@@ -20,11 +20,11 @@ import {
   Keyboard,
   Animated,
 } from 'react-native';
-import { useRouter, useFocusEffect } from 'expo-router';
+import { useRouter } from 'expo-router';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { auth, db } from '../firebase.config';
-import { collection, addDoc, doc, getCountFromServer, onSnapshot, query, serverTimestamp, setDoc, where } from 'firebase/firestore';
+import { collection, addDoc, doc, onSnapshot, serverTimestamp, setDoc } from 'firebase/firestore';
 import { getFunctions, httpsCallable } from 'firebase/functions';
 import BottomBar from '@/components/BottomBar';
 import { SCREEN_PAD } from '@/components/ui/layout';
@@ -33,68 +33,29 @@ import { useAuth } from '../providers/AuthProvider';
 import { useTheme } from '../providers/ThemeProvider';
 import { tap, press } from '../utils/haptics';
 import TutorialButton from '../components/tutorial/TutorialButton';
-import { buildPostTour } from '../components/tutorial/tourSteps';
-import { useTour, useTourTarget } from '../providers/TourProvider';
-import { getSeen, setSeen } from '../lib/tutorialFlags';
+import IntroCard, { FEED_PAGES, type IntroPage } from '../components/tutorial/IntroCard';
+
+// What the bonus posts button says. The rule is functions/src/dailyBonusAccrual.ts: every 2 days
+// with no post banks one, up to 3. The stance is Brian's (2026-12-03); the sentences are a draft.
+const PACE_PAGES: IntroPage[] = [
+  {
+    title: '1 post every other day',
+    body: [
+      'BeKin does not condone posting to social media every day, let alone more. So you get 1 post every other day.',
+      'Bonus posts are for the days in between. Spend your time out in the world: every 2 days you go without posting banks one, up to 3.',
+    ],
+  },
+];
+import { Ionicons } from '@expo/vector-icons';
+import { useTourTarget } from '../providers/TourProvider';
+import FloatField from '../components/FloatField';
 
 // BottomBar's row is 64pt; its bottom padding (max(insets.bottom, 8)) is added at the call site.
 const BOTTOM_BAR_HEIGHT = 64;
 const DRAFT_KEY = '@bekin_post_draft';
-
-// ─── Floating-label field ───────────────────────────────────────────────────
-type FloatFieldProps = TextInputProps & {
-  label: string;
-  value: string;
-  fieldStyle?: object;
-  themeColors?: { primary: string; subtle: string; text: string; border: string; inputBg: string };
-};
-
-function FloatField({ label, value, fieldStyle, themeColors, ...rest }: FloatFieldProps) {
-  const [focused, setFocused] = useState(false);
-  const anim = useRef(new Animated.Value(value ? 1 : 0)).current;
-  const PRIMARY = themeColors?.primary ?? '#2F6FED';
-  const SUBTLE = themeColors?.subtle ?? '#9CA3AF';
-  const TEXT = themeColors?.text ?? '#111827';
-  const BORDER = themeColors?.border ?? '#D1D5DB';
-  const INPUT_BG = themeColors?.inputBg ?? '#FAFAFA';
-
-  const floated = focused || !!value;
-
-  useEffect(() => {
-    Animated.timing(anim, {
-      toValue: floated ? 1 : 0,
-      duration: 160,
-      useNativeDriver: false,
-    }).start();
-  }, [floated]);
-
-  const labelTop  = anim.interpolate({ inputRange: [0, 1], outputRange: [14, 6] });
-  const labelSize = anim.interpolate({ inputRange: [0, 1], outputRange: [16, 11] });
-  const labelColor = anim.interpolate({
-    inputRange: [0, 1],
-    outputRange: [SUBTLE, focused ? PRIMARY : SUBTLE],
-  });
-  const borderColor = focused ? PRIMARY : BORDER;
-
-  return (
-    <View style={[styles.floatWrap, { borderColor, backgroundColor: INPUT_BG }, fieldStyle]}>
-      <Animated.Text
-        style={[styles.floatLabel, { top: labelTop, fontSize: labelSize, color: labelColor }]}
-        numberOfLines={1}
-      >
-        {label}
-      </Animated.Text>
-      <TextInput
-        {...rest}
-        value={value}
-        style={[styles.floatInput, { color: TEXT }, rest.multiline && styles.floatInputMulti]}
-        placeholderTextColor="transparent"
-        onFocus={(e) => { setFocused(true); rest.onFocus?.(e); }}
-        onBlur={(e)  => { setFocused(false); rest.onBlur?.(e); }}
-      />
-    </View>
-  );
-}
+// Who saw their last complaint. Remembered for next time, EXCEPT friends' feeds: that one is never
+// the starting choice (Brian: putting a complaint in friends' feeds must be a conscious act each time).
+const COMPLAINT_VIS_KEY = '@bekin_complaint_visibility';
 
 // ─── Screen ─────────────────────────────────────────────────────────────────
 export default function CreatePostScreen() {
@@ -145,55 +106,27 @@ export default function CreatePostScreen() {
   }, [complaintOn, complaintName]);
   const complaintNameRef = useRef<string | null>(null);
   complaintNameRef.current = complaintName;
+  const [shuffling, setShuffling] = useState(false);
   const shuffleName = useMemo(
-    () => makeNameShuffler(() => complaintNameRef.current, setComplaintName, (msg) => Alert.alert("Couldn't change your name", msg)),
+    () => makeNameShuffler(() => complaintNameRef.current, setComplaintName, (msg) => Alert.alert("Couldn't change your name", msg), setShuffling),
     []
   );
-  // The posting-pace line is for newcomers: once they have posted 3 times they know it.
-  const [knowsPace, setKnowsPace] = useState(false);
-  useEffect(() => {
-    const uid = auth.currentUser?.uid;
-    if (!uid) return;
-    getCountFromServer(query(collection(db, 'Posts'), where('author', '==', uid)))
-      .then((c) => setKnowsPace(c.data().count >= 3))
-      .catch(() => {});
-  }, []);
   // UCS reads one piece of text: the title leads (it usually names who it is about).
   const complaintText = useMemo(() => `${title.trim()}\n${content.trim()}`.trim().slice(0, 4000), [title, content]);
   const read = useMemo(() => readComplaint(complaintText, { notSure }), [complaintText, notSure]);
   const complaintReady =
     read.words >= MIN_WORDS && (read.quiet || (read.goals.who && read.goals.what && read.goals.better));
-  const { startTour } = useTour();
-  const limitTarget = useTourTarget('post-limit');
   const bonusTarget = useTourTarget('post-bonus');
+  const complaintTarget = useTourTarget('post-complaint');
+  // The ? shows the same small card the Feed shows once (posts, complaints); the bonus posts
+  // pill is a button that explains the pace. Both sit over this screen and close on a tap outside.
+  const [introOpen, setIntroOpen] = useState(false);
+  const [paceOpen, setPaceOpen] = useState(false);
+  const startPostTour = () => setIntroOpen(true);
 
-  const startPostTour = () => {
-    startTour(
-      buildPostTour({
-        goSettings: () => router.navigate('/settings'),
-        goPost: () => router.navigate('/create-post'),
-      })
-    );
-  };
-
-  // Auto-show the post tour the first time this screen is focused (once). BottomBar exposes no
-  // tab-press event, so focus is the right trigger.
-  useFocusEffect(
-    useCallback(() => {
-      let active = true;
-      (async () => {
-        const seen = await getSeen('post');
-        if (active && !seen) {
-          setSeen('post');
-          startPostTour();
-        }
-      })();
-      return () => {
-        active = false;
-      };
-      // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [])
-  );
+  // The post tour is opt-in (the ? in the header). It used to auto-start on the first visit, which
+  // put five steps of rules and a trip to Settings between a new user and their first post; the pace
+  // note it opened with is already on screen above the Post button.
 
   const functions = getFunctions();
   const checkPostAllowed = httpsCallable<{ useBonus: boolean }, { allowed: boolean; reason?: string; availableDay?: string }>(
@@ -222,6 +155,7 @@ export default function CreatePostScreen() {
   useEffect(() => {
     (async () => {
       try {
+        if ((await AsyncStorage.getItem(COMPLAINT_VIS_KEY)) === 'hidden') setVisibility('hidden');
         const raw = await AsyncStorage.getItem(DRAFT_KEY);
         if (raw) {
           const d = JSON.parse(raw);
@@ -367,6 +301,10 @@ export default function CreatePostScreen() {
 
   // Post it: on the complaint system first (it can still refuse), then as a BeKin post unless the
   // author hid it from friends.
+  // A complaint is two writes: the complaint system, then the BeKin post. Once the first has gone
+  // through it is remembered here, so a retry after the SECOND one fails (no signal, a rules
+  // hiccup) picks up at the BeKin post and never files the complaint twice.
+  const filedRef = useRef<{ draftId: string; out: Submitted; spent?: boolean } | null>(null);
   const handleComplaintPost = async (o: { useRewrite: boolean; removePII: boolean; keepPoints: number[]; acceptTerms: boolean }) => {
     press();
     if (postingComplaint || !analysis) return;
@@ -381,7 +319,10 @@ export default function CreatePostScreen() {
           return;
         }
       }
-      const out = await ucsSubmit({ draftId: analysis.draftId, ...o, visibility });
+      const filed = filedRef.current?.draftId === analysis.draftId ? filedRef.current.out : null;
+      const out = filed ?? (await ucsSubmit({ draftId: analysis.draftId, ...o, visibility }));
+      filedRef.current = { draftId: analysis.draftId, out };
+      AsyncStorage.setItem(COMPLAINT_VIS_KEY, visibility === 'hidden' ? 'hidden' : 'profile').catch(() => {});
       let postId: string | null = null;
       // Kept for the author under users/{uid}/complaints (owner-only): what they wrote, and which
       // BeKin post carries it, so their profile can list every complaint and hide one later.
@@ -390,12 +331,48 @@ export default function CreatePostScreen() {
         await AsyncStorage.removeItem(DRAFT_KEY);
         setTitle(''); setLink(''); setContent('');
       } else {
-        const spend = visibility === 'feed' && limited ? (await checkPostAllowed({ useBonus: true })).data : { allowed: true };
-        if (spend.allowed) {
-          postId = await writePost(
-            { complaint: true, spice: analysis.result.spice ?? 1, ...(visibility === 'profile' ? { feedHidden: true } : {}) },
-            true
+        try {
+          // A retry must not pay twice: the bonus post was already spent on the first attempt.
+          const paid = filedRef.current?.spent === true;
+          const spend = visibility === 'feed' && limited && !paid ? (await checkPostAllowed({ useBonus: true })).data : { allowed: true };
+          if (spend.allowed && filedRef.current) filedRef.current.spent = true;
+          if (spend.allowed) {
+            postId = await writePost(
+              { complaint: true, spice: analysis.result.spice ?? 1, ...(visibility === 'profile' ? { feedHidden: true } : {}) },
+              true
+            );
+          }
+        } catch {
+          // Filed, but the BeKin post did not go through. Keep it in their own list (as hidden,
+          // which is what it is right now) and offer the second half again. The draft stays.
+          if (out.submissionId && auth.currentUser) {
+            await setDoc(
+              doc(db, 'users', auth.currentUser.uid, 'complaints', out.submissionId),
+              { ...mine, postId: null, visibility: 'hidden' },
+              { merge: true }
+            ).catch(() => {});
+          }
+          setPostingComplaint(false);
+          Alert.alert(
+            "It's filed, but not on BeKin yet",
+            'Your complaint is on the record. Posting it to BeKin did not go through.',
+            [
+              {
+                text: 'Leave it off BeKin',
+                style: 'cancel',
+                onPress: () => {
+                  filedRef.current = null;
+                  AsyncStorage.removeItem(DRAFT_KEY).catch(() => {});
+                  setTitle(''); setLink(''); setContent('');
+                  setAnalysis(null);
+                  setComplaintOn(false);
+                  setNotSure(false);
+                },
+              },
+              { text: 'Try again', onPress: () => { void handleComplaintPost(o); } },
+            ]
           );
+          return;
         }
       }
       if (out.submissionId && auth.currentUser) {
@@ -405,6 +382,7 @@ export default function CreatePostScreen() {
           { merge: true }
         ).catch(() => {});
       }
+      filedRef.current = null;
       setAnalysis(null);
       setComplaintOn(false);
       setNotSure(false);
@@ -497,6 +475,10 @@ export default function CreatePostScreen() {
   // never by starving the buttons of breathing room against the tab bar.
   const bottomPadding = BOTTOM_BAR_HEIGHT + Math.max(insets.bottom, 8) + 20;
 
+  // Two kinds of post: something nice, or a complaint. A complaint gets the Universal Complaint
+  // System's help (Rudy) and its own choices about who sees it. Placed in the form below.
+  const complaintSwitch = <ComplaintSwitchRow on={complaintOn} onChange={setComplaintOn} innerRef={complaintTarget} />;
+
   return (
     <>
       <SafeAreaView style={{ flex: 1, backgroundColor: colors.bg }} edges={['top', 'left', 'right']}>
@@ -518,34 +500,8 @@ export default function CreatePostScreen() {
               <Text style={[styles.h1, { color: colors.text }]}>New Post</Text>
               <TutorialButton onPress={startPostTour} style={styles.headerHelp} />
             </View>
-            <View ref={limitTarget} collapsable={false}>
-            {knowsPace ? null : (
-              <Text style={[styles.rateNote, { color: colors.subtle }]}>
-                1 post every other day · Bank up to 3 bonus posts by taking days off
-              </Text>
-            )}
-            </View>
 
             <View style={[styles.form, { flex: 1 }]}>
-              {/* Two kinds of post: something nice, or a complaint. A complaint gets the Universal
-                  Complaint System's help (Rudy below) and its own choices about who sees it. */}
-              <View style={[styles.complaintRow, { borderColor: complaintOn ? '#E0452B' : colors.border, backgroundColor: colors.inputBg }]}>
-                <Text style={styles.complaintEmoji}>🌶️</Text>
-                <View style={{ flex: 1 }}>
-                  <Text style={[styles.complaintTitle, { color: colors.text }]}>Post as a complaint</Text>
-                  <Text style={[styles.complaintSub, { color: colors.subtle }]}>
-                    Universal Complaint System. No limit unless it goes to friends&apos; feeds.
-                  </Text>
-                </View>
-                <Switch
-                  value={complaintOn}
-                  onValueChange={(v) => { tap(); setComplaintOn(v); }}
-                  trackColor={{ false: colors.border, true: '#E0452B' }}
-                  thumbColor="#fff"
-                  accessibilityLabel="Post as a complaint"
-                />
-              </View>
-
               <FloatField
                 label="Title"
                 value={title}
@@ -597,16 +553,27 @@ export default function CreatePostScreen() {
                     <Text style={[styles.counterExceeded, { color: colors.error }]}>Character limit exceeded</Text>
                   )}
                 </View>
-                <View ref={bonusTarget} collapsable={false} style={[styles.bonusPill, { borderColor: colors.border, backgroundColor: colors.inputBg }]}>
+                {/* A button: the pace used to be a line of small print at the top of the screen. */}
+                <Pressable
+                  ref={bonusTarget}
+                  collapsable={false}
+                  onPress={() => setPaceOpen(true)}
+                  hitSlop={8}
+                  style={({ pressed }) => [styles.bonusPill, { borderColor: colors.primary, backgroundColor: colors.inputBg }, pressed && { opacity: 0.7 }]}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${bonusPosts} ${bonusPosts === 1 ? 'bonus post' : 'bonus posts'}. How posting works`}
+                >
                   <Text style={[styles.bonusCount, { color: colors.primary }]}>{bonusPosts}</Text>
-                  <Text style={[styles.bonusLabel, { color: colors.subtle }]}>
+                  <Text style={[styles.bonusLabel, { color: colors.text }]}>
                     {bonusPosts === 1 ? 'bonus post' : 'bonus posts'}
                   </Text>
-                </View>
+                  <Ionicons name="information-circle-outline" size={15} color={colors.primary} />
+                </Pressable>
               </View>
 
               {complaintOn ? (
                 <>
+                  {complaintSwitch}
                   <ComplaintPanel
                     read={read}
                     notSure={notSure}
@@ -616,6 +583,7 @@ export default function CreatePostScreen() {
                     reading={analyzing}
                     name={complaintName}
                     onShuffle={shuffleName}
+                    shuffling={shuffling}
                   />
                   <Pressable
                     onPress={handleComplaintNext}
@@ -678,10 +646,17 @@ export default function CreatePostScreen() {
                   }
                 </Pressable>
               )}
+
+              {/* Complaint switch. OFF: sits LAST, under Post, so someone posting normally sees
+                  everything they need before it (Brian, 2026-11-26). ON: it heads the complaint
+                  section above instead, so the switch just flipped stays on screen. */}
+              {complaintOn ? null : complaintSwitch}
             </View>
           </ScrollView>
 
         </KeyboardAvoidingView>
+        <IntroCard visible={introOpen} pages={FEED_PAGES} onClose={() => setIntroOpen(false)} />
+        <IntroCard visible={paceOpen} pages={PACE_PAGES} onClose={() => setPaceOpen(false)} />
 
         <BottomBar />
 
@@ -735,39 +710,12 @@ const styles = StyleSheet.create({
   form:        { gap: 12 },
 
   // ── floating label field ──
-  floatWrap: {
-    borderWidth: 1.5,
-    borderRadius: 12,
-    paddingHorizontal: 14,
-    paddingTop: 22,
-    paddingBottom: 10,
-    position: 'relative',
-  },
-  floatLabel: {
-    position: 'absolute',
-    left: 14,
-    fontWeight: '500',
-  },
-  floatInput: {
-    fontSize: 16,
-    padding: 0,
-    margin: 0,
-  },
-  floatInputMulti: {
-    minHeight: 96,
-    textAlignVertical: 'top',
-  },
-
   // ── counter ──
   counterRow:      { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   counterText:     { fontSize: 12, fontWeight: '500' },
   counterExceeded: { fontSize: 12, fontWeight: '600' },
 
   // ── submit ──
-  complaintRow: { flexDirection: 'row', alignItems: 'center', gap: 10, borderWidth: 1, borderRadius: 14, paddingHorizontal: 12, paddingVertical: 10 },
-  complaintEmoji: { fontSize: 22 },
-  complaintTitle: { fontSize: 15, fontWeight: '800' },
-  complaintSub: { fontSize: 12, marginTop: 1 },
   submitBtn: {
     borderRadius: 14,
     paddingVertical: 15,
@@ -797,7 +745,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderRadius: 999,
     paddingHorizontal: 10,
-    paddingVertical: 4,
+    paddingVertical: 6,
   },
   bonusCount: {
     fontSize: 15,

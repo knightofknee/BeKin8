@@ -21,8 +21,10 @@ import FriendCelebration, { type FriendCelebrationVariant } from "../components/
 import UpdateModal from "../components/UpdateModal";
 import ErrorBoundary, { logClientError } from "../components/ErrorBoundary";
 import { getSeen } from "../lib/tutorialFlags";
+import { getTourOffer, setTourOffer, INVITE_CLAIM_DONE_KEY } from "../lib/tourOffer";
 import {
   parseInviteCode,
+  parseGuestId,
   stashPendingInvite,
   getPendingInvite,
   clearPendingInvite,
@@ -34,8 +36,8 @@ import {
   stashPendingInviteExtras,
   getPendingInviteExtras,
 } from "../lib/inviteLink";
-import { doc, setDoc, serverTimestamp, arrayUnion } from "firebase/firestore";
-import { db } from "../firebase.config";
+import { doc, setDoc, serverTimestamp, arrayUnion, collection, deleteDoc, onSnapshot, type QueryDocumentSnapshot } from "firebase/firestore";
+import { auth, db } from "../firebase.config";
 import { ensureAutoUsername } from "../lib/autoUsername";
 import { setAnalyticsUser, track, trackScreen } from "../lib/analytics";
 
@@ -67,6 +69,10 @@ const PUBLIC_ROUTES = new Set<string>([
   "/legal",
 ]);
 
+// The post/profile link someone opened before signing in (see the gate below). In memory only:
+// it is for the sign-in that follows straight away.
+let linkAfterSignIn: string | null = null;
+
 function Gate() {
   const { user, initialized, profile, profileLoaded } = useAuth();
   const { colors, isDark } = useTheme();
@@ -81,12 +87,17 @@ function Gate() {
 
     if (user) {
       if (pathname === "/" || pathname === "/signup") {
+        // A post or profile link tapped while signed out: go there now instead of dropping it.
+        const link = linkAfterSignIn;
+        linkAfterSignIn = null;
         router.replace("/home");
+        if (link) setTimeout(() => router.push(link as any), 350);
       }
     } else {
       // /legal/privacy, /legal/terms, /legal/guidelines are the real routes, so any
       // /legal/* path is public even though the set only lists the "/legal" base.
       if (!PUBLIC_ROUTES.has(pathname) && !pathname.startsWith("/legal")) {
+        if (/^\/bekin\/(p|u)\/[^/]+$/.test(pathname)) linkAfterSignIn = pathname;
         router.replace("/");
       }
     }
@@ -196,6 +207,12 @@ function Gate() {
       router.replace(`/feed?scrollToPostId=${postId}`);
     } else if (t === "friend_request") {
       router.replace("/friends");
+    } else if (t === "friend_joined") {
+      // A friend came in through my link (or accepted my request): land where the beacon is.
+      router.replace("/home");
+    } else if (t === "follow") {
+      // A new follower: the notifications list, where the entry has Follow back.
+      router.replace("/activity");
     }
   }, [pendingNotif, initialized, navState?.key, user, pathname, router]);
 
@@ -208,6 +225,50 @@ function Gate() {
   // Link-made friendship celebration (variant 'first' = new user pre-tutorial, 'link' = existing
   // user adding via link; names can be several when a claim-all matched multiple sharers).
   const [celebrate, setCelebrate] = useState<{ names: string[]; variant: FriendCelebrationVariant } | null>(null);
+  const celebrateRef = useRef(celebrate);
+  celebrateRef.current = celebrate;
+
+  // "Your friend is here" notices (functions/src/friendNotice.ts): someone came in through MY
+  // link, or accepted MY request. The server writes one doc per friend and pushes; here the same
+  // news gets its celebration whenever the app is next open (with or without the push), and the
+  // doc is deleted once shown. Link arrivals go first; acceptances follow when that one closes.
+  const noticeDocsRef = useRef<QueryDocumentSnapshot[]>([]);
+  const showFriendNotices = React.useCallback(() => {
+    if (celebrateRef.current) return;
+    const now = Date.now();
+    // The name is stamped a moment after the doc lands; give it a few seconds before going without.
+    const ready = noticeDocsRef.current.filter((d) => {
+      const x = d.data() as any;
+      return !!x?.name || now - (x?.createdAt?.toMillis?.() ?? 0) > 15_000;
+    });
+    if (!ready.length) return;
+    // One kind at a time: new people who came in through my link, existing users who used it, then
+    // people from the same group invite, then accepted requests. The rest show on the next pass.
+    const kindOf = (d: QueryDocumentSnapshot) => {
+      const k = (d.data() as any)?.kind;
+      return k === "accepted" || k === "group" || k === "linked" ? k : "joined";
+    };
+    const variant: FriendCelebrationVariant = (["joined", "linked", "group", "accepted"] as const).find((k) => ready.some((d) => kindOf(d) === k))!;
+    const group = ready.filter((d) => kindOf(d) === variant);
+    track("friend_notice_shown", { kind: variant, count: group.length });
+    setCelebrate({ names: group.map((d) => String((d.data() as any)?.name || "")), variant });
+    const shown = new Set(group.map((d) => d.id));
+    noticeDocsRef.current = noticeDocsRef.current.filter((d) => !shown.has(d.id));
+    group.forEach((d) => deleteDoc(d.ref).catch(() => {}));
+  }, []);
+  useEffect(() => {
+    const uid = user?.uid;
+    noticeDocsRef.current = [];
+    if (!uid) return;
+    return onSnapshot(
+      collection(db, "users", uid, "friendNotices"),
+      (snap) => {
+        noticeDocsRef.current = snap.docs;
+        showFriendNotices();
+      },
+      () => {}
+    );
+  }, [user?.uid, showFriendNotices]);
 
   // Warm my own invite code the moment we know who's signed in, so the Friends screen's
   // "Share friend link" button is live immediately instead of waiting on a cold callable.
@@ -228,7 +289,7 @@ function Gate() {
     // so the redeem can let this person into the beacon and the app can open it.
     const via = Platform.OS === "web" ? "web" : "link";
     Promise.resolve(stashPendingInvite(code))
-      .then(() => stashPendingInviteExtras(parseBeaconToken(incomingUrl), via))
+      .then(() => stashPendingInviteExtras(parseBeaconToken(incomingUrl), via, parseGuestId(incomingUrl)))
       .then(() => {
         redeemDoneRef.current = false;
         setInviteTick((t) => t + 1);
@@ -258,27 +319,41 @@ function Gate() {
   // whether this IP recently visited an invite link. A match auto-friends with NO confirm
   // (product call: minimum new-user friction). Visits serve EVERY install on the network while
   // they live (a group sharing one link all auto-connect); the guards against a wrong match are
-  // server-side (2h visit expiry, self-invite filtering), and the celebration screen names who
+  // server-side (24h visit expiry, self-invite filtering), and the celebration screen names who
   // you connected with, so a rare shared-WiFi mismatch is visible and unfriendable.
   useEffect(() => {
     if (Platform.OS !== "ios") return;
     if (!initialized || !navState?.key || !user) return;
-    const CLAIM_KEY = "@bekin_invite_claim_done";
+    const CLAIM_KEY = INVITE_CLAIM_DONE_KEY;
     (async () => {
       try {
         if (await AsyncStorage.getItem(CLAIM_KEY)) return;
-        await AsyncStorage.setItem(CLAIM_KEY, "1"); // one-shot per install, whatever the outcome
-        if (await getPendingInvite()) return; // a tapped link already carries the invite
+        // One-shot per install, but only once the question was actually ANSWERED. Marking it done
+        // up front meant one failed call (offline, a cold start, App Check not ready on a fresh
+        // install) lost the friend's invite for good; now a failure leaves it for the next launch.
+        if (await getPendingInvite()) { // a tapped link already carries the invite
+          await AsyncStorage.setItem(CLAIM_KEY, "1");
+          return;
+        }
         const invites = await claimDeferredInvites();
-        if (!invites.length) return;
+        // Marked answered only after the redeems below, when there are any: Home waits on this
+        // key to learn whether a beacon is about to open (lib/tourOffer inviteArrivalSettled).
+        if (!invites.length) {
+          await AsyncStorage.setItem(CLAIM_KEY, "1");
+          return;
+        }
         // Redeem every matched sharer directly (idempotent server-side); celebrate the ones that
         // actually created a new friendship.
         const names: string[] = [];
         let created = 0;
+        let toBeacon = false;
         for (const inv of invites) {
           try {
-            const res = await redeemInviteCode(inv.code, { beaconToken: inv.beaconToken, via: "install" });
-            if (res.ok && res.beaconId) setPendingBeaconId(res.beaconId);
+            const res = await redeemInviteCode(inv.code, { beaconToken: inv.beaconToken, via: "install", guestId: inv.guestId });
+            if (res.ok && res.beaconId) {
+              toBeacon = true;
+              await arriveAtBeacon(res.beaconId);
+            }
             if (res.ok && !res.already) {
               track("invite_redeemed", { via: "install", beacon: !!res.beaconId });
               created += 1;
@@ -289,7 +364,9 @@ function Gate() {
             // one bad code must not sink the rest
           }
         }
-        if (created > 0) {
+        await AsyncStorage.setItem(CLAIM_KEY, "1");
+        // Headed into a beacon's chat: nothing goes in front of it (see arriveAtBeacon).
+        if (created > 0 && !toBeacon) {
           const tourDone = await getSeen("beacon").catch(() => false);
           setCelebrate({ names, variant: tourDone ? "link" : "first" });
         }
@@ -318,11 +395,12 @@ function Gate() {
         const extras = await getPendingInviteExtras();
         const res = await redeemInviteCode(code, extras);
         if (res.ok) {
+          // Before the pending code is cleared: Home waits on that to learn whether a beacon is coming.
+          if (res.beaconId) await arriveAtBeacon(res.beaconId);
           await clearPendingInvite();
           redeemDoneRef.current = true;
-          if (res.beaconId) setPendingBeaconId(res.beaconId);
-          if (!res.already) {
-            track("invite_redeemed", { via: extras.via, beacon: !!res.beaconId });
+          if (!res.already) track("invite_redeemed", { via: extras.via, beacon: !!res.beaconId });
+          if (!res.already && !res.beaconId) {
             // New users (tutorial not completed yet) get the first-friend celebration, then land
             // on the tutorial when they dismiss it. Existing users get the quicker 'link' variant.
             const tourDone = await getSeen("beacon").catch(() => false);
@@ -350,6 +428,18 @@ function Gate() {
     // and this dep makes the redeem pass actually re-run for it (after the stash write landed).
   }, [initialized, navState?.key, user?.uid, online, inviteTick]);
 
+  // A link brought them to a beacon: open its chat, at once. No "you're connected" screen first,
+  // and no tour on top; someone who has not had the tour is offered it later (lib/tourOffer).
+  const arriveAtBeacon = async (beaconId: string) => {
+    setPendingBeaconId(beaconId);
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+    try {
+      const [done, shown] = await Promise.all([getSeen("beacon"), getSeen("beacon_intro")]);
+      if (!done && !shown && (await getTourOffer(uid)).state === "none") await setTourOffer(uid, { state: "pending" });
+    } catch {}
+  };
+
   useEffect(() => {
     if (!pendingBeaconId || celebrate || !user) return;
     if (pathname === "/" || pathname === "/signup") return;
@@ -358,7 +448,7 @@ function Gate() {
       setPendingBeaconId(null);
       track("beacon_opened_from_link");
       router.replace(`/home?beaconId=${encodeURIComponent(id)}`);
-    }, 1500);
+    }, 300);
     return () => clearTimeout(t);
   }, [pendingBeaconId, celebrate, user, pathname, router]);
 
@@ -397,7 +487,11 @@ function Gate() {
           visible={!!celebrate}
           friendNames={celebrate?.names ?? []}
           variant={celebrate?.variant ?? "first"}
-          onDone={() => setCelebrate(null)}
+          onDone={() => {
+            setCelebrate(null);
+            celebrateRef.current = null;
+            setTimeout(showFriendNotices, 400); // any notice still waiting (see showFriendNotices)
+          }}
         />
         {/* App Store update nudge: checks at launch + on foreground, gated so it never
             covers the login screen or an active tour. */}

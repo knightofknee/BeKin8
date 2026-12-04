@@ -11,6 +11,16 @@ export const BEACONS_LEDGE = {"u": 0.5, "v": 0.868};
 export const BEACONS_MAIN = require('../../assets/images/skins/beacons/main.webp');
 export const BEACONS_MAIN_LIT = require('../../assets/images/skins/beacons/main-lit.webp');
 export const BEACONS_MAIN_ASPECT = 1.5417;
+/** The top front log + log ends, drawn again OVER the flame so it burns inside the crib. */
+export const BEACONS_MAIN_FRONT = require('../../assets/images/skins/beacons/main-front.webp');
+export const BEACONS_MAIN_FRONT_LIT = require('../../assets/images/skins/beacons/main-front-lit.webp');
+/** Fire glowing in the kindling, top of the crib first, then each gap going down. */
+export const BEACONS_MAIN_GLOW = [
+  require('../../assets/images/skins/beacons/main-bed.webp'),
+  require('../../assets/images/skins/beacons/main-gap1.webp'),
+  require('../../assets/images/skins/beacons/main-gap2.webp'),
+  require('../../assets/images/skins/beacons/main-gap3.webp'),
+];
 
 export type BeaconSite = {
   /** ground point on the painting, fractions of the image */

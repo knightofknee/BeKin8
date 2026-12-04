@@ -94,7 +94,8 @@ const COMMENT_MAX = 500;
 type CommentComposerProps = {
   draftKey: string;
   sending: boolean;
-  onSend: (body: string) => void;
+  /** Resolves false when the comment did not go through, so the composer can give the words back. */
+  onSend: (body: string) => Promise<boolean>;
   onFocusScroll: () => void;
   composerFocusedRef: React.MutableRefObject<boolean>;
 };
@@ -131,7 +132,7 @@ const CommentComposer = React.memo(function CommentComposer({
     setComposerContentH(0);
     if (saveTimer.current) clearTimeout(saveTimer.current);
     AsyncStorage.removeItem(draftKey).catch(() => {});
-    onSend(body);
+    void onSend(body).then((ok) => { if (!ok) setText((cur) => cur || body); });
   };
 
   const remaining = COMMENT_MAX - text.length;
@@ -349,8 +350,8 @@ export default function PostComments({ post, onClose, targetCommentId }: Props) 
   const handleSendBody = useCallback((body: string) => {
     press();
     const meNow = auth.currentUser;
-    if (!meNow) return;
-    (async () => {
+    if (!meNow) return Promise.resolve(false);
+    return (async () => {
       try {
         setSending(true);
         const authorName = await resolveMyName(meNow.uid);
@@ -362,8 +363,13 @@ export default function PostComments({ post, onClose, targetCommentId }: Props) 
           deleted: false,
         });
         pendingScrollRef.current = true;
+        return true;
       } catch (e: any) {
-        Alert.alert('Comment failed', e?.message ?? 'Could not send your comment. Please try again.');
+        // A public post is readable by anyone public, but only the author's friends and followers
+        // are in its audience, and the audience is who may comment.
+        if (e?.code === 'permission-denied') Alert.alert("Can't comment yet", 'Only friends and followers can comment on this post.');
+        else Alert.alert('Comment failed', e?.message ?? 'Could not send your comment. Please try again.');
+        return false;
       } finally {
         setSending(false);
       }

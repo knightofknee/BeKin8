@@ -12,6 +12,7 @@ import { Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-na
 import { Ionicons } from '@expo/vector-icons';
 import type { BeaconSkin } from '../lib/beaconSkins';
 import BeaconStructure from './BeaconStructure';
+import { BeaconPyreFront } from './structures/BeaconPyre';
 import BeaconScene from './BeaconScene';
 import { ARRIVE_MS, RELAY_MAX_MS, type ScenePerson } from './scenes/BeaconsScene';
 import BeaconFire from './BeaconFireSkia';
@@ -169,6 +170,11 @@ export default function StylePreview({
           ) : skin.fire === 'flame' ? (
             <BeaconFire {...common} />
           ) : null}
+          {skin.structure === 'mountains' && (
+            <View style={[styles.structWrap, { top, left: ax - STRUCT / 2, height: h }]}>
+              <BeaconPyreFront size={STRUCT} lit={lit} focused />
+            </View>
+          )}
         </View>
       )}
 

@@ -22,6 +22,7 @@ export type BeaconStructureKind =
   | 'logs'
   | 'stainedglass'
   | 'castlewall'
+  | 'library'
   | 'bonfire'
   | 'mountains'
   | 'aurora'
@@ -65,7 +66,13 @@ export type BeaconSkin = {
   /** Skia flame CHARACTER, so each skin's fire moves differently (not just recolored):
    *  width = half-width as a fraction of flame height (base shader used 0.42),
    *  turb  = sway/turbulence multiplier (1 = base), speed = vertical noise scroll (base 2.4). */
-  flameShape: { width: number; turb: number; speed: number };
+  flameShape: {
+    width: number; turb: number; speed: number;
+    /** What makes this fire look unlike the others (BeaconFireSkia's FlameLook): tip = width left at
+     *  the top, tongues/tcount = how the top edge breaks into separate tips, licks = flame tearing
+     *  off above, embers = rising glints, bloom = the catch-light on ignition, lean = wind. */
+    tip?: number; tongues?: number; tcount?: number; licks?: number; embers?: number; bloom?: number; lean?: number;
+  };
   /** Flame gradient stops [bottom (hot), top (cool)]. Skia fire reads core[0]/mid[0]/outer[1]. */
   outer: [string, string];
   mid: [string, string];
@@ -79,7 +86,8 @@ export type BeaconSkin = {
   /** Ignition spring + dramatic extras (screen shake + expanding shockwave ring). delayMs holds the
    *  flame back after the lit edge so a structure one-shot can land first (the bonfire's thrown
    *  torch travels 900ms; the flame, bloom, shock, and shake all wait for the impact). */
-  ignition: { damping: number; stiffness: number; shake: boolean; shockwave: boolean; delayMs?: number };
+  /** style = how the flame grows on ignition (see BeaconFireSkia): no skin overshoots its size. */
+  ignition: { damping: number; stiffness: number; shake: boolean; shockwave: boolean; delayMs?: number; style?: 'swell' | 'kindle' | 'roar' | 'smolder' };
   smoke: {
     tintLow: string; // warm, near the fire (SVG fallback smoke only; Skia smoke is neutral)
     tintHigh: string; // cool, up high
@@ -114,7 +122,8 @@ const CAMPFIRE: BeaconSkin = {
   // narrow tip with a wider flame floating over it.
   origin: 0.66, // seat inside the painted teepee, in the kindling (sprite box 34..95)
   flameScale: 0.9,
-  flameShape: { width: 0.23, turb: 1.0, speed: 2.4 }, // base ~61px = teepee width at the seat
+  // Three dancing tongues with the odd lick tearing off: a lively little fire.
+  flameShape: { width: 0.23, turb: 1.0, speed: 2.4, tip: 0.22, tongues: 0.8, tcount: 3, licks: 0.45, embers: 4, bloom: 0.3 }, // base ~61px = teepee width at the seat
   outer: ['#FF8A1F', '#D8431A'],
   mid: ['#FFC24A', '#FF7A1A'],
   core: ['#FFF7D6', '#FFCE3E'],
@@ -122,7 +131,7 @@ const CAMPFIRE: BeaconSkin = {
   flicker: { sy: 0.1, sx: 0.05, rot: 3, period: 1.5 },
   ember: { color: '#FFCF7A', count: 3 },
   spark: { color: '#FFE0A0', count: 8 },
-  ignition: { damping: 12, stiffness: 170, shake: false, shockwave: false }, // quick cozy kindle
+  ignition: { damping: 12, stiffness: 170, shake: false, shockwave: false, style: 'kindle' }, // catches in the kindling, then climbs
   smoke: { tintLow: '#C7A98A', tintHigh: '#9AA3B2', opacity: 0.3, plumes: 5, rise: 1.0, drift: 24 },
   sound: { ignite: require('../assets/sounds/campfire-ignite.m4a'), crackle: require('../assets/sounds/campfire-crackle.m4a') },
   tap: { noun: 'campfire', tint: '#FFE7B0' },
@@ -197,11 +206,33 @@ const OLD_GUARD: BeaconSkin = {
   structure: 'castlewall',
   origin: 0.36, // seat in the heaped wood, just under the basket rim (sprite box 13..95)
   flameScale: 1.0,
-  flameShape: { width: 0.3, turb: 0.9, speed: 2.2 }, // base about as wide as the wood load
+  // A bulky roaring watchfire: broad to the top, two heavy tongues, flame tearing off, many sparks.
+  flameShape: { width: 0.3, turb: 1.05, speed: 2.9, tip: 0.44, tongues: 0.5, tcount: 2, licks: 0.9, embers: 7, bloom: 0.5 }, // base about as wide as the wood load
   glow: { center: '#FFD89A', edge: '#FF8A2A', cy: -70, rx: 60, ry: 92 },
-  ignition: { damping: 15, stiffness: 135, shake: false, shockwave: false },
+  ignition: { damping: 15, stiffness: 135, shake: false, shockwave: false, style: 'roar' },
   sound: { ignite: require('../assets/sounds/oldguard-ignite.m4a'), crackle: require('../assets/sounds/oldguard-crackle.m4a') },
   tap: { noun: 'basket', tint: '#F1E6CE' },
+};
+
+// The Library (2026-12-02, Brian's art): a green banker's lamp on a reading-room table at night,
+// for study groups. No fire at all: the lamp's lit state is its own painting, and the scene
+// (scenes/LibraryScene) throws its light on the table and then switches on the lamps on the other
+// tables one by one. Took Stained Glass's slot.
+const LIBRARY: BeaconSkin = {
+  ...CAMPFIRE,
+  showsPeople: false,
+  id: 'library',
+  label: 'The Library',
+  blurb: 'A reading lamp in a quiet library. Switch it on to invite others.',
+  structure: 'library',
+  fire: 'none',
+  smokeKind: 'none',
+  origin: 0.33, // under the shade, where the bulb is (sprite box 8..95)
+  glow: { center: '#FFE7AE', edge: '#F2B24A', cy: -20, rx: 60, ry: 60 },
+  ignition: { damping: 15, stiffness: 135, shake: false, shockwave: false },
+  smoke: { tintLow: '#C7A98A', tintHigh: '#9AA3B2', opacity: 0, plumes: 0, rise: 1.0, drift: 26 },
+  sound: { ignite: require('../assets/sounds/library-ignite.m4a'), crackle: require('../assets/sounds/library-crackle.m4a'), crackleVol: 0.7 },
+  tap: { noun: 'lamp', tint: '#E4F1DC' },
 };
 
 // Bonfire, round 4 (2026-07-29): a BIG COUNTRY BONFIRE UNDER THE SETTING SUN. What makes a
@@ -252,9 +283,9 @@ const BEACONS: BeaconSkin = {
   showsPeople: true,
   blurb: 'Light yours, and watch the mountains answer.',
   structure: 'mountains',
-  origin: 0.54, // seat at the upper course, so the crown burns inside the flame
+  origin: 0.488, // seat in the kindling bed INSIDE the crib; BeaconPyreFront draws the top front log over the flame
   flameScale: 0.8,
-  flameShape: { width: 0.27, turb: 0.7, speed: 1.8 }, // base ~63px = the upper log's span; calm column
+  flameShape: { width: 0.31, turb: 0.7, speed: 1.8, tip: 0.26, tongues: 0.18, tcount: 1, licks: 0, embers: 3, bloom: 0.35 }, // base fills the crib between the side logs; calm column
   outer: ['#FFC56B', '#FF9A3C'],
   mid: ['#FFE0A0', '#FFB347'],
   core: ['#FFF7D6', '#FFD98C'],
@@ -262,7 +293,7 @@ const BEACONS: BeaconSkin = {
   flicker: { sy: 0.06, sx: 0.03, rot: 2, period: 2.2 },
   ember: { color: '#FFD98C', count: 2 },
   spark: { color: '#FFE6B0', count: 4 },
-  ignition: { damping: 18, stiffness: 125, shake: false, shockwave: false }, // calm swell
+  ignition: { damping: 18, stiffness: 125, shake: false, shockwave: false, style: 'swell' }, // calm swell
   smoke: { tintLow: '#AEB6C4', tintHigh: '#AEB6C4', opacity: 0.2, plumes: 4, rise: 1.0, drift: 16 },
   sound: { ignite: require('../assets/sounds/beacons-ignite.m4a'), crackle: require('../assets/sounds/beacons-crackle.m4a') },
   tap: { noun: 'pyre', tint: '#E9EEFA' },
@@ -349,12 +380,13 @@ const SMOKE_SIGNAL: BeaconSkin = {
   smokeKind: 'none',
   origin: 0.74, // seat in the wood under the pine boughs (painted sprite, box 62..95)
   flameScale: 0.5,
-  flameShape: { width: 0.24, turb: 0.85, speed: 2.2 }, // base ~36px = the small lay's spread
+  // A low smoldering fire under the boughs: ragged little tips, no sparks to speak of.
+  flameShape: { width: 0.24, turb: 0.85, speed: 2.0, tip: 0.2, tongues: 0.6, tcount: 4, licks: 0, embers: 1, bloom: 0.2 }, // base ~36px = the small lay's spread
   outer: ['#FF8A1F', '#D8431A'],
   mid: ['#FFC24A', '#FF7A1A'],
   core: ['#FFF7D6', '#FFCE3E'],
   glow: { center: '#FFD89A', edge: '#FF8A2A', cy: -40, rx: 36, ry: 52 },
-  ignition: { damping: 14, stiffness: 150, shake: false, shockwave: false },
+  ignition: { damping: 14, stiffness: 150, shake: false, shockwave: false, style: 'smolder' },
   smoke: { tintLow: '#E8EBF0', tintHigh: '#F2F4F8', opacity: 0.5, plumes: 0, rise: 1.0, drift: 14 },
   // Its own dry high-desert fire now (was borrowing the beacons wind clips, which faded to near
   // silence): crisp dry crackle + a soft blanket-lift whoosh that matches the puff releases.
@@ -492,8 +524,12 @@ export const HIDDEN_BEACON_SKINS: BeaconSkin[] = [SKY_LANTERNS, SEARCHLIGHT, STO
 // the slot is reused. OLD GUARD is gone as a skin: its stained-glass rebuild became STAINED GLASS,
 // and a new Old Guard (a realistic castle wall, from painted art) is planned. Anyone whose saved
 // style was 'lakeshore' or 'oldguard' falls back to the default via getSkin.
+// STAINED GLASS is retired from the picker (Brian, 2026-12-01: hard on the eyes, bad unlit, and
+// glass is not a way to signal anyone). Its slot goes to THE LIBRARY (a reading-room desk lamp, for
+// study groups), in since 2026-12-02: 9 styles again.
 void LAKESHORE;
-export const BEACON_SKINS: BeaconSkin[] = [BEACONS, CAMPFIRE, OLD_GUARD, SMOKE_SIGNAL, STAINED_GLASS, AURORA, TOWER, LIGHTHOUSE, FIREWORKS];
+void STAINED_GLASS;
+export const BEACON_SKINS: BeaconSkin[] = [BEACONS, CAMPFIRE, LIBRARY, OLD_GUARD, SMOKE_SIGNAL, AURORA, TOWER, LIGHTHOUSE, FIREWORKS];
 export const DEFAULT_SKIN_ID = 'beacons';
 
 export function getSkin(id: string | null | undefined): BeaconSkin {

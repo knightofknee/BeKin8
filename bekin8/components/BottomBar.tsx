@@ -6,9 +6,10 @@ import { Ionicons } from "@expo/vector-icons";
 import { collection, onSnapshot, query, where } from "firebase/firestore";
 import { auth, db } from "../firebase.config";
 import { useTheme } from "../providers/ThemeProvider";
+import { useAuth } from "../providers/AuthProvider";
 import { tap } from "../utils/haptics";
 
-type TabKey = "home" | "feed" | "friends" | "settings";
+type TabKey = "home" | "feed" | "search" | "friends" | "settings";
 type IoniconName = keyof typeof Ionicons.glyphMap;
 type Tab = {
   key: TabKey;
@@ -26,17 +27,24 @@ const TABS: Tab[] = [
   { key: "friends",     label: "Friends",  icon: "people-outline",    iconActive: "people",    color: "#10B981", href: "/friends" },
   { key: "settings",    label: "Settings", icon: "settings-outline",  iconActive: "settings",  color: "#64748B", href: "/settings" },
 ];
+// Only people with a public profile (Advanced Settings) get this one, in the CENTER of the bar:
+// it lists public profiles' posts.
+const SEARCH_TAB: Tab = { key: "search", label: "Search", icon: "search-outline", iconActive: "search", color: "#8B5CF6", href: "/search" };
+const TABS_WITH_SEARCH: Tab[] = [TABS[0], TABS[1], SEARCH_TAB, TABS[2], TABS[3]];
 
 export default function BottomBar() {
   const { colors } = useTheme();
   const router = useRouter();
   const pathname = usePathname();
   const insets = useSafeAreaInsets();
+  const { profile } = useAuth();
+  const tabs = profile?.publicProfile ? TABS_WITH_SEARCH : TABS;
 
   const activeKey: TabKey | null = useMemo(() => {
     if (pathname?.startsWith("/home"))         return "home";
     if (pathname?.startsWith("/feed"))         return "feed";
     if (pathname?.startsWith("/friends"))      return "friends";
+    if (pathname?.startsWith("/search"))       return "search";
     // Writing a post is part of Feed (its "New post" button); there is no Post tab.
     if (pathname?.startsWith("/create-post"))  return "feed";
     if (pathname?.startsWith("/settings"))     return "settings";
@@ -86,7 +94,7 @@ export default function BottomBar() {
       ]}
     >
       <View style={styles.row}>
-        {TABS.map((tab) => {
+        {tabs.map((tab) => {
           const active = activeKey === tab.key;
           const showBadge = tab.key === "friends" && pendingRequests > 0;
           return (
