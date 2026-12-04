@@ -63,13 +63,17 @@ const FLARE = 1.12;
 // less). One entry per chain site; must be at least as long as BEACONS_SITES.
 type SiteLook = FlameLook & { tall: number; kindleMs: number };
 const SITE_LOOKS: SiteLook[] = [
-  { width: 0.27, turb: 0.7, speed: 1.8, tip: 0.3, tongues: 0.2, tcount: 1, licks: 0, embers: 3, lean: 0.05, tall: 1.0, kindleMs: 900 },
-  { width: 0.33, turb: 0.95, speed: 2.3, tip: 0.24, tongues: 0.75, tcount: 3, licks: 0.4, embers: 4, lean: 0.09, tall: 0.84, kindleMs: 900 },
-  { width: 0.22, turb: 0.6, speed: 1.6, tip: 0.36, tongues: 0.1, tcount: 1, licks: 0.25, embers: 2, lean: 0.03, tall: 1.18, kindleMs: 1200 },
-  { width: 0.3, turb: 1.1, speed: 2.6, tip: 0.2, tongues: 0.6, tcount: 2, licks: 0.7, embers: 5, lean: 0.12, tall: 0.93, kindleMs: 750 },
-  { width: 0.25, turb: 0.8, speed: 2.0, tip: 0.42, tongues: 0.35, tcount: 2, licks: 0, embers: 2, lean: 0.06, tall: 1.08, kindleMs: 1050 },
-  { width: 0.35, turb: 0.9, speed: 2.2, tip: 0.26, tongues: 0.85, tcount: 4, licks: 0.3, embers: 3, lean: 0.1, tall: 0.8, kindleMs: 800 },
-  { width: 0.24, turb: 0.65, speed: 1.7, tip: 0.32, tongues: 0.3, tcount: 1, licks: 0.5, embers: 4, lean: 0.04, tall: 1.12, kindleMs: 1300 },
+  // Each ridge has its own weather and its own pile: a wide low blaze in a sheltered saddle, a
+  // tall thin one streaming off an exposed crest, a ragged one being torn about. wind = how hard
+  // the gusts work on it; lean = the steady set of the wind there. ONE prevailing direction
+  // for the whole range (all leans positive, like your own pyre), differing only in strength.
+  { width: 0.3, turb: 0.8, speed: 1.9, tip: 0.28, tongues: 0.3, tcount: 2, licks: 0.3, embers: 4, lean: 0.06, wind: 0.9, tall: 1.0, kindleMs: 1100 },
+  { width: 0.4, turb: 1.0, speed: 2.4, tip: 0.22, tongues: 0.8, tcount: 3, licks: 0.45, embers: 5, lean: 0.05, wind: 0.6, tall: 0.72, kindleMs: 1000 },
+  { width: 0.19, turb: 0.6, speed: 1.7, tip: 0.4, tongues: 0.1, tcount: 1, licks: 0.5, embers: 3, lean: 0.12, wind: 1.2, tall: 1.3, kindleMs: 1500 },
+  { width: 0.31, turb: 1.25, speed: 2.9, tip: 0.18, tongues: 0.65, tcount: 2, licks: 0.85, embers: 6, lean: 0.1, wind: 1.1, tall: 0.9, kindleMs: 850 },
+  { width: 0.24, turb: 0.7, speed: 1.6, tip: 0.46, tongues: 0.25, tcount: 2, licks: 0.1, embers: 2, lean: 0.03, wind: 0.4, tall: 1.12, kindleMs: 1300 },
+  { width: 0.38, turb: 0.95, speed: 2.2, tip: 0.24, tongues: 0.9, tcount: 4, licks: 0.35, embers: 4, lean: 0.16, wind: 1.1, tall: 0.78, kindleMs: 950 },
+  { width: 0.21, turb: 0.75, speed: 2.0, tip: 0.3, tongues: 0.35, tcount: 1, licks: 0.6, embers: 5, lean: 0.08, wind: 1.25, tall: 1.2, kindleMs: 1600 },
 ];
 
 // Flicker seeds, one per chain site (incommensurate periods keep the fires from locking step).
@@ -86,6 +90,8 @@ const SEEDS = [
 const CHAIN = BEACONS_SITES;
 // The painting is drawn this many screen-widths wide (it is cropped at the sides).
 const BG_ZOOM = 1.25;
+
+const DISTANT_WIND = 1 / 3;
 
 /** A tall leaning flame: base hw wide at (cx, y), tip h above and `lean` to the side. One mass. */
 const tallFlame = (cx: number, y: number, hw: number, h: number, lean: number) =>
@@ -121,7 +127,9 @@ type ChainFlameProps = {
   catchX: number;
 };
 function ChainFlame({ env, clock, skin, px, seat, fh, offset, rally, look, catchX }: ChainFlameProps) {
-  const lk = lookUniforms({ ...look, bloom: 0 });
+  // Far fires move a third as much in the gusts as the main pyre (Brian, 2026-12-03): at their
+  // size full gusts read as flailing. Their differences in build and lean stay.
+  const lk = lookUniforms({ ...look, bloom: 0, wind: (look.wind ?? 0) * DISTANT_WIND, root: 1 });
   const c0 = rgb(skin.core[0]);
   const c1 = rgb(skin.mid[0]);
   const c2 = rgb(skin.outer[1]);

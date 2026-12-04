@@ -71,7 +71,9 @@ export type BeaconSkin = {
     /** What makes this fire look unlike the others (BeaconFireSkia's FlameLook): tip = width left at
      *  the top, tongues/tcount = how the top edge breaks into separate tips, licks = flame tearing
      *  off above, embers = rising glints, bloom = the catch-light on ignition, lean = wind. */
-    tip?: number; tongues?: number; tcount?: number; licks?: number; embers?: number; bloom?: number; lean?: number;
+    tip?: number; tongues?: number; tcount?: number; licks?: number; embers?: number; bloom?: number; lean?: number; wind?: number;
+    /** root = wood-fire root and unequal tongues (0/1); grow = how slowly each part comes up on ignition. */
+    root?: number; grow?: number;
   };
   /** Flame gradient stops [bottom (hot), top (cool)]. Skia fire reads core[0]/mid[0]/outer[1]. */
   outer: [string, string];
@@ -87,7 +89,7 @@ export type BeaconSkin = {
    *  flame back after the lit edge so a structure one-shot can land first (the bonfire's thrown
    *  torch travels 900ms; the flame, bloom, shock, and shake all wait for the impact). */
   /** style = how the flame grows on ignition (see BeaconFireSkia): no skin overshoots its size. */
-  ignition: { damping: number; stiffness: number; shake: boolean; shockwave: boolean; delayMs?: number; style?: 'swell' | 'kindle' | 'roar' | 'smolder' };
+  ignition: { damping: number; stiffness: number; shake: boolean; shockwave: boolean; delayMs?: number; style?: 'swell' | 'kindle' | 'roar' | 'smolder' | 'catch' };
   smoke: {
     tintLow: string; // warm, near the fire (SVG fallback smoke only; Skia smoke is neutral)
     tintHigh: string; // cool, up high
@@ -285,15 +287,20 @@ const BEACONS: BeaconSkin = {
   structure: 'mountains',
   origin: 0.488, // seat in the kindling bed INSIDE the crib; BeaconPyreFront draws the top front log over the flame
   flameScale: 0.8,
-  flameShape: { width: 0.31, turb: 0.7, speed: 1.8, tip: 0.26, tongues: 0.18, tcount: 1, licks: 0, embers: 3, bloom: 0.35 }, // base fills the crib between the side logs; calm column
-  outer: ['#FFC56B', '#FF9A3C'],
-  mid: ['#FFE0A0', '#FFB347'],
-  core: ['#FFF7D6', '#FFD98C'],
-  glow: { center: '#FFD89A', edge: '#FF9A3C', cy: -56, rx: 46, ry: 72 },
+  // A wood fire on a mountain top (2026-12-03, after the ChatGPT review in art/review/): base fills
+  // the crib between the side logs; root = hot pockets instead of a white slab, unequal tongues
+  // that trade places, fine sparks; grow = each part of the wood comes up slowly once the fire
+  // reaches it; wind works on it.
+  flameShape: { width: 0.31, turb: 0.85, speed: 2.0, tip: 0.2, tongues: 0.6, tcount: 3, licks: 0.24, embers: 3, bloom: 0.6, lean: 0.04, wind: 1, root: 1, grow: 0.9 },
+  // Amber and gold, cream only in the hottest pockets (was near-white through the whole lower half).
+  outer: ['#FFC56B', '#F28732'],
+  mid: ['#FFBE59', '#FFB347'],
+  core: ['#FFE9AF', '#FFD98C'],
+  glow: { center: '#F6A34A', edge: '#FF9A3C', cy: -56, rx: 46, ry: 72 },
   flicker: { sy: 0.06, sx: 0.03, rot: 2, period: 2.2 },
   ember: { color: '#FFD98C', count: 2 },
   spark: { color: '#FFE6B0', count: 4 },
-  ignition: { damping: 18, stiffness: 125, shake: false, shockwave: false, style: 'swell' }, // calm swell
+  ignition: { damping: 18, stiffness: 125, shake: false, shockwave: false, style: 'catch' }, // catches top left, then races across and surges up
   smoke: { tintLow: '#AEB6C4', tintHigh: '#AEB6C4', opacity: 0.2, plumes: 4, rise: 1.0, drift: 16 },
   sound: { ignite: require('../assets/sounds/beacons-ignite.m4a'), crackle: require('../assets/sounds/beacons-crackle.m4a') },
   tap: { noun: 'pyre', tint: '#E9EEFA' },

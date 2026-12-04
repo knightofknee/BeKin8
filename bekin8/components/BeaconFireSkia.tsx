@@ -50,6 +50,11 @@ uniform float u_licks;      // 0..1 flames that tear off above the body
 uniform float u_embers;     // rising ember glints (0..8)
 uniform float u_bloom;      // strength of the catch-light on ignition (0 = none)
 uniform float u_lean;       // sideways lean, as a fraction of height (wind)
+uniform float u_wind;       // gusts: 0 = still air, 1 = an exposed mountain top
+uniform float u_root;       // 0 = the plain bright base; 1 = a wood fire's root: separate hot pockets with
+                            //     darker flame and fuel between, amber channels in the body, fine sparks
+uniform float u_grow;       // how long a column takes to reach full height once the front gets to it,
+                            //     in base half-widths of front travel (2.4 = quick sweep, ~0.9 = a slow local catch)
 uniform vec3  u_col0;       // hot core
 uniform vec3  u_col1;       // mid
 uniform vec3  u_col2;       // cool tip
@@ -64,6 +69,10 @@ float vnoise(vec2 p){
 float fbm(vec2 p){ float v = 0.0; float amp = 0.5; for (int i = 0; i < 5; i++){ v += amp * vnoise(p); p *= 2.02; amp *= 0.5; } return v; }
 
 half4 main(vec2 fragCoord){
+  // A fire that is out draws NOTHING. (The height below is clamped to 1px so nothing divides by
+  // zero; without this a fire at zero still drew a one-pixel sliver of flame along its wood. The
+  // Beacons' distant piles stay mounted while unlit, so they all showed it.)
+  if (u_progress <= 0.001) return half4(0.0);
   vec2 d = fragCoord - u_origin;
   // A fire is LIT SOMEWHERE and spreads: it does not inflate from a point. The base is the wood's
   // full width from the first frame; the fire front runs out from u_catch along the wood line, and
@@ -73,10 +82,44 @@ half4 main(vec2 fragCoord){
   float fhAll = max(u_scale * u_progress, 1.0);          // whole-fire height: glow, embers, shock
   float fhFull = max(u_scale * max(u_progress, 1.0), 1.0);
   float halfW = fhFull * u_width;
-  float xn = (d.x - u_lean * max(-d.y, 0.0)) / halfW;
-  float reach = (u_spread * 3.9 - abs(xn - u_catch)) / 2.4;  // <0 the front has not got here yet
+  // WIND. It comes in gusts, not as one steady lean: a slow swing either way, a quicker flutter on
+  // top of it, and now and then a hard gust that lays the flame over. The base stays put (it is
+  // in the wood); the bend grows with height, so the top whips while the bottom only leans. A
+  // hard gust also presses the flame down and tears more off the top. (u_time is offset per fire,
+  // so the distant piles are not hit at the same moment.)
+  float gSlow = (vnoise(vec2(u_time * 0.23, 7.7)) - 0.5) * 2.0;
+  float gFast = (vnoise(vec2(u_time * 1.15, 3.3)) - 0.5) * 2.0;
+  float gHard = smoothstep(0.62, 0.9, vnoise(vec2(u_time * 0.16, 19.1)));
+  // The hard gust blows the way the slow swing is already going. That side is eased, never a
+  // sign(): a hard switch made the whole flame blink across in one frame when the swing crossed
+  // over mid-gust. It may change fast, it may not jump.
+  float gSide = smoothstep(-0.45, 0.45, gSlow + 0.2) * 2.0 - 1.0;
+  float gust = u_wind * (gSlow * 0.75 + gFast * 0.3 + gHard * 0.9 * gSide);
+  float wdir = u_lean < 0.0 ? -1.0 : 1.0;
+  gust += u_wind * u_root * wdir * 0.22;   // a prevailing wind: it swings both ways but favours one
+  // GUST EVENTS on top of that randomness (Brian, 2026-12-03). A solid gust at a random moment
+  // every 2 to 4 minutes, and one that lays the fire right over at each 10 minutes of burning on
+  // screen. They blow down the prevailing wind (the way u_lean sets), build and ease off smoothly,
+  // and are scaled by u_wind, so still-air skins never get them.
+  float slot = floor(u_time / 180.0);
+  float tMed = u_time - (slot * 180.0 + hash(vec2(slot, 61.7)) * 60.0);
+  float evMed = slot < 0.5 ? 0.0 : smoothstep(0.0, 0.6, tMed) * (1.0 - smoothstep(2.0, 3.2, tMed));
+  float tBig = u_time - floor(u_time / 600.0) * 600.0;
+  float evBig = u_time < 600.0 ? 0.0 : smoothstep(0.0, 0.7, tBig) * (1.0 - smoothstep(2.9, 4.6, tBig));
+  // An event takes the wind over: the ordinary swing fades under it, so it cannot cancel it out.
+  gust = mix(gust, u_wind * wdir * 2.1, evMed * 0.85);
+  gust = mix(gust, u_wind * wdir * (3.0 + gFast * 0.25), evBig * 0.95);
+  float evt = max(evMed * 0.6, evBig) * min(u_wind, 1.0);
+  float up = max(-d.y, 0.0);
+  float bend = (u_lean + gust * 0.12) * up + gust * 0.24 * up * up / fhFull;
+  float press = 1.0 - 0.16 * min(abs(gust), 1.6) / 1.6 * u_wind - 0.2 * evt;
+  float xn = (d.x - bend) / halfW;
+  // The front has to cross the whole base (1 + |catch| half-widths) and then the last column has
+  // to finish growing (u_grow more). Small u_grow = the front moves slowly and each column takes
+  // its time: you can still see where it started a second in.
+  float reach = (u_spread * (1.0 + abs(u_catch) + u_grow) - abs(xn - u_catch)) / u_grow;  // <0 the front has not got here yet
   float rel = u_spread >= 0.999 ? 1.0 : smoothstep(0.0, 1.0, reach);
-  float fh = max(u_scale * u_progress * rel, 1.0);       // THIS column's height
+  float fh = max(u_scale * u_progress * rel * press, 1.0); // THIS column's height
   float yn = -d.y / fh;                 // 0 at base, 1 near tip (up)
   float ynN = -d.y / fhFull;            // same, against the full fire (noise must not stretch as it grows)
   float grown = smoothstep(0.0, 1.0, u_spread);
@@ -90,7 +133,7 @@ half4 main(vec2 fragCoord){
   float fhg = max(fhAll * (0.28 + 0.72 * grown), 1.0);
   float gd = length(vec2(d.x - gx, d.y * 1.25)) / (fhg * 0.9);
   float gflick = 0.82 + 0.18 * vnoise(vec2(u_time * 1.6, 2.0));
-  float gcov = (1.0 - smoothstep(0.0, 1.0, gd)) * 0.42 * u_progress * (0.35 + 0.65 * grown) * gflick;
+  float gcov = (1.0 - smoothstep(0.0, 1.0, gd)) * mix(0.42, 0.24, u_root) * u_progress * (0.35 + 0.65 * grown) * gflick;
   gcov += u_ignite * (1.0 - smoothstep(0.0, 1.5, gd)) * 0.7 * u_bloom;  // the catch-light, on the spot that caught
   prem += u_glow * gcov; a += gcov;
 
@@ -105,7 +148,10 @@ half4 main(vec2 fragCoord){
     // skin's fire has a silhouette of its own (one calm column, three dancing tongues, ...).
     float tph = xn * u_tcount * 1.5708 + (vnoise(vec2(u_time * 0.8, 3.1)) - 0.5) * 3.0;
     float tw = 0.5 + 0.5 * sin(tph * 2.0 + vnoise(vec2(xn * 1.3 + 9.0, u_time * 1.6)) * 3.0);
-    float top = 1.0 - u_tongues * 0.55 * tw * smoothstep(0.12, 0.6, yn);
+    // u_root: the tongues are UNEQUAL and trade places (one shoulder rises while another thins),
+    // instead of an even crown bobbing in step.
+    float tamp = mix(1.0, 0.35 + 1.25 * vnoise(vec2(xn * u_tcount * 0.8 + 3.0, u_time * 0.6)), u_root);
+    float top = 1.0 - min(u_tongues * 0.55 * tw * tamp, 0.62) * smoothstep(0.12, 0.6, yn);
     float yt = yn / max(top, 0.35);                  // height measured against this column's own tip
     // The bottom FADES into the wood at full width. It used to narrow to nothing just under the
     // seat, which drew the bright core as a downward triangle sitting on the logs.
@@ -117,18 +163,46 @@ half4 main(vec2 fragCoord){
                * (1.0 - smoothstep(0.9, 1.32, yt))
                * smoothstep(0.2, 0.65, n + (1.0 - dist) * 0.5);
     // LICKS: flame that tears off the top and climbs on its own before it burns out.
-    if (u_licks > 0.001) {
+    if (u_licks + u_wind > 0.001) {
       float ln = fbm(vec2(xn * 2.4 + 5.0, yn * 2.2 - u_time * u_speed * 1.25));
       float lick = smoothstep(0.54, 0.68, ln)
-                 * smoothstep(0.7, 0.95, yn) * (1.0 - smoothstep(1.15, 1.65, yn))
+                 * smoothstep(0.7, 0.95, yn) * (1.0 - smoothstep(1.15, mix(1.65, 1.38, u_root), yn))
+                 * smoothstep(0.55, 1.0, u_spread)       // nothing tears off a fire that is still catching
                  * (1.0 - smoothstep(0.15, 0.85, abs(xn + sway)));
-      body = max(body, lick * u_licks);
+      body = max(body, lick * min(u_licks + mix(0.5, 0.22, u_root) * u_wind * gHard + 0.5 * evt, 1.0));
     }
     body = clamp(body, 0.0, 1.0);
     vec3 fcol = mix(u_col0, u_col1, smoothstep(0.0, 0.4, yt));
     fcol = mix(fcol, u_col2, smoothstep(0.38, 0.95, yt));
-    fcol += (1.0 - smoothstep(0.0, 0.55, dist)) * (1.0 - smoothstep(0.0, 0.45, yn)) * 0.6;
-    float fcov = body * seatFade * u_intensity;
+    // The core. Plain (u_root 0): one white boost across the whole base. As a wood fire
+    // (u_root 1): that boost nearly goes (it stacked with the bed below into a white slab that hid
+    // the fuel), and the heat sits in a few POCKETS that stay put on the fuel and breathe, with
+    // darker amber flame between them and darker channels running up the body.
+    // Pockets are low, squat blobs ON the fuel (not columns: a pocket that ran up the flame drew
+    // white pillars). Their place drifts slowly; their heat breathes faster.
+    float rootZ = 1.0 - smoothstep(0.03, 0.2, ynN);
+    float pk = vnoise(vec2(xn * 2.1 + 11.0 + u_time * 0.07, ynN * 5.0 - u_time * 0.4)) * 0.72
+             + vnoise(vec2(xn * 5.3 - 4.0, u_time * 1.2)) * 0.28;
+    // Soft-edged and never white: a hard bright pocket read as a light bulb in the kindling.
+    float pocket = smoothstep(0.4, 0.82, pk) * (1.0 - smoothstep(0.0, 0.2, ynN));
+    float chan = 1.0 - smoothstep(0.30, 0.58, n);
+    // As a wood fire the colour also runs to amber sooner going up (the plain flame holds its
+    // pale core through the lower half).
+    fcol = mix(fcol, mix(u_col1, u_col2, smoothstep(0.1, 0.75, yt)), u_root * 0.6);
+    fcol = mix(fcol, u_col2 * 0.84, u_root * (0.55 * chan * smoothstep(0.05, 0.45, yn) + 0.22 * rootZ * (1.0 - pocket)));
+    fcol += (1.0 - smoothstep(0.0, 0.55, dist)) * (1.0 - smoothstep(0.0, 0.45, yn)) * mix(0.6, 0.0, u_root);
+    fcol = mix(fcol, u_col0, u_root * pocket * 0.45);
+    // The root is SOLID flame. (2026-12-03: thinning it between the pockets left a faint band
+    // on the wood, a gap, then the body: the fire looked like it floated above its own base.
+    // Pockets vary the COLOUR down there, never the coverage.) The fill closes the holes the
+    // body's noise cuts low down, wherever this part of the wood has caught.
+    float caught = u_spread >= 0.999 ? 1.0 : smoothstep(0.0, 0.35, reach);
+    float fill = (1.0 - smoothstep(0.6, 0.98, abs(xn))) * (1.0 - smoothstep(0.02, 0.3, ynN)) * caught * min(u_progress, 1.0);
+    body = max(body, fill * u_root);
+    // Same for a COLUMN the fire has not reached yet (or has barely): under ~3px tall it fades out,
+    // so there is no thin line along the uncaught part of the wood while the fire is catching.
+    float tall = smoothstep(1.0, 3.5, u_scale * u_progress * rel * press);
+    float fcov = body * seatFade * u_intensity * tall;
     prem += fcol * fcov; a += fcov;
 
     // molten FIRE BED hugging the wood line so the fuel's top reads engulfed, not perched on.
@@ -137,7 +211,8 @@ half4 main(vec2 fragCoord){
     float bedX = 1.0 - smoothstep(0.70, 1.0, abs(xn));
     float bedOn = u_spread >= 0.999 ? 1.0 : smoothstep(0.0, 0.3, reach);  // only where it has caught
     float bed = bedY * bedX * bedOn * u_progress * u_intensity;
-    prem += mix(u_col0, u_col1, 0.35) * bed * 0.55; a += bed * 0.4;
+    bed *= mix(1.0, pocket, u_root);
+    prem += mix(mix(u_col0, u_col1, 0.35), u_col1, u_root) * bed * mix(0.55, 0.1, u_root); a += bed * mix(0.4, 0.12, u_root);
   }
 
   // ---- ignition SHOCKWAVE: a thin ring racing outward from the base, fading as it grows ----
@@ -152,18 +227,20 @@ half4 main(vec2 fragCoord){
   // ---- rising EMBER glints ----
   for (int i = 0; i < 8; i++){
     float fi = float(i);
-    float on = step(fi + 0.5, u_embers);
+    float on = step(fi + 0.5, u_embers + 5.0 * u_ignite * u_root);   // a burst of sparks as it takes
     float sp = 0.35 + hash(vec2(fi, 1.7)) * 0.4;
     float ph = fract(u_time * sp + hash(vec2(fi, 4.2)));
-    float ex = (hash(vec2(fi, 7.3)) - 0.5) * fhAll * 0.7 * (0.2 + ph);
     float ey = -fhAll * (0.55 + ph * 1.1);
+    float ex = (hash(vec2(fi, 7.3)) - 0.5) * fhAll * 0.7 * (0.2 + ph)
+             + (u_lean + gust * 0.34) * (-ey);          // sparks go with the wind
     float ed = length(fragCoord - (u_origin + vec2(ex, ey)));
-    float e = exp(-ed * ed / (7.0 + ph * 12.0)) * (1.0 - ph) * u_progress * smoothstep(0.5, 1.0, u_spread) * on;
-    prem += u_col1 * e * 1.5; a += e;
+    // u_root: fine orange sparks (about a point across), not glowing beads.
+    float e = exp(-ed * ed / mix(7.0 + ph * 12.0, 1.3 + ph * 1.6, u_root)) * (1.0 - ph) * min(u_progress, 1.0) * smoothstep(0.5, 1.0, u_spread) * on;
+    prem += mix(u_col1 * 1.5, u_col2 * 1.25, u_root) * e; a += e;
   }
 
   a = clamp(a, 0.0, 1.0);
-  return half4(clamp(prem, 0.0, 2.0), a);
+  return half4(clamp(prem, 0.0, mix(2.0, 1.12, u_root)), a);
 }
 `;
 
@@ -174,6 +251,12 @@ const effect = makeShaderEffect(FIRE_SKSL, 'BeaconFireSkia');
 export type FlameLook = {
   width: number; turb: number; speed: number;
   tip?: number; tongues?: number; tcount?: number; licks?: number; embers?: number; bloom?: number; lean?: number;
+  /** Gusts (0 still air .. 1 an exposed mountain top): swing, flutter and the odd hard gust. */
+  wind?: number;
+  /** 1 = a wood fire's root: hot pockets, amber channels, unequal tongues, fine sparks (The Beacons). */
+  root?: number;
+  /** Ignition: how slowly each part of the wood comes up once the fire reaches it (see u_grow). */
+  grow?: number;
 };
 /** The look as shader uniforms (worklet-safe plain numbers), with the calm single column as default. */
 export function lookUniforms(l: FlameLook) {
@@ -188,6 +271,9 @@ export function lookUniforms(l: FlameLook) {
     u_embers: l.embers ?? 5,
     u_bloom: l.bloom ?? 0.45,
     u_lean: l.lean ?? 0,
+    u_wind: l.wind ?? 0,
+    u_root: l.root ?? 0,
+    u_grow: l.grow ?? 2.4,
   };
 }
 /** The same fire, for scenes that burn it elsewhere at another size (The Beacons' chain). */
@@ -216,6 +302,9 @@ export default function BeaconFireSkia({ skin, active, anchorX, anchorY, measure
   const progress = useSharedValue(active ? 1 : 0);
   // How far the fire has run across the wood (see the shader). 1 whenever it is not being lit.
   const spread = useSharedValue(1);
+  // Wind on the fire, 0..1 of the skin's own. Freshly lit it burns in near-still air so it is seen
+  // in all its glory (Brian, 2026-12-03); the wind comes up after about 17 seconds.
+  const calm = useSharedValue(1);
   const ignite = useSharedValue(0);
   const shock = useSharedValue(0);
   const shakeX = useSharedValue(0);
@@ -271,16 +360,30 @@ export default function BeaconFireSkia({ skin, active, anchorX, anchorY, measure
         // It catches low on one side, runs across the wood, and climbs as it goes. The pace of
         // that run is the pace of the ignition; a detonation (shockwave skins) takes the whole
         // pile at once.
+        cancelAnimation(calm);
+        calm.value = 0.06;
+        calm.value = withDelay(wait + 17000, withTiming(1, { duration: 7000, easing: Easing.inOut(Easing.quad) }));
         cancelAnimation(spread);
         if (skin.ignition.shockwave) {
           spread.value = 1;
         } else {
-          const runMs = style === 'kindle' ? 1900 : style === 'roar' ? 1000 : style === 'smolder' ? 2500 : 1700;
+          const runMs = style === 'catch' ? 780 : style === 'kindle' ? 1900 : style === 'roar' ? 1000 : style === 'smolder' ? 2500 : 1700;
           spread.value = 0;
           // Off the mark at once (no dead beat after the tap), then it eases as the far side fills in.
-          spread.value = staged(withTiming(1, { duration: runMs, easing: Easing.out(Easing.quad) }));
+          // 'catch' runs at an even pace: with a small flameShape.grow the fire is still a local
+          // patch at 0.3s and you can still say where it started at 1s.
+          spread.value = staged(withTiming(1, { duration: runMs, easing: style === 'catch' ? Easing.in(Easing.quad) : Easing.out(Easing.quad) }));
         }
-        if (style === 'kindle') {
+        if (style === 'catch') {
+          // It catches, then EXPLODES into action (Brian, 2026-12-03: "it is supposed to explode
+          // into action to some degree", "it is supposed to be exciting"): the run across the
+          // wood accelerates, and the fire surges a little past its size as it takes, then
+          // settles. One surge, timed, no ringing spring.
+          progress.value = staged(withSequence(
+            withTiming(1.16, { duration: 620, easing: Easing.out(Easing.cubic) }),
+            withTiming(1, { duration: 650, easing: Easing.inOut(Easing.quad) })
+          ));
+        } else if (style === 'kindle') {
           progress.value = staged(withTiming(1, { duration: 1300, easing: Easing.inOut(Easing.quad) }));
         } else if (style === 'roar') {
           progress.value = staged(withTiming(1, { duration: 620, easing: Easing.out(Easing.cubic) }));
@@ -292,7 +395,7 @@ export default function BeaconFireSkia({ skin, active, anchorX, anchorY, measure
         } else {
           progress.value = staged(withSpring(1, { damping: 18, stiffness: 125, mass: 0.8 }));
         }
-        ignite.value = staged(withSequence(withTiming(1, { duration: 120 }), withTiming(0, { duration: 700 })));
+        ignite.value = staged(withSequence(withTiming(1, { duration: style === 'catch' ? 260 : 120 }), withTiming(0, { duration: style === 'catch' ? 1500 : 700 })));
         if (skin.ignition.shockwave) {
           shock.value = 0;
           shock.value = staged(withTiming(1, { duration: 560 }));
@@ -327,7 +430,7 @@ export default function BeaconFireSkia({ skin, active, anchorX, anchorY, measure
 
   useEffect(
     () => () => {
-      cancelAnimation(progress); cancelAnimation(ignite); cancelAnimation(spread);
+      cancelAnimation(progress); cancelAnimation(ignite); cancelAnimation(spread); cancelAnimation(calm);
       cancelAnimation(shock); cancelAnimation(shakeX); cancelAnimation(shakeY);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -346,6 +449,7 @@ export default function BeaconFireSkia({ skin, active, anchorX, anchorY, measure
       u_origin: [anchorX + shakeX.value, anchorY + shakeY.value],
       u_scale: uScale,
       ...look,
+      u_wind: look.u_wind * calm.value,
       u_col0: [col0[0], col0[1], col0[2]],
       u_col1: [col1[0], col1[1], col1[2]],
       u_col2: [col2[0], col2[1], col2[2]],

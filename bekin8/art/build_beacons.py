@@ -194,6 +194,7 @@ def burning_layers(orig, dark, lit):
         out = src.copy()
         out.putalpha(m)
         save(out, name, 90)
+    front_mask = m
 
     import random
     lum = orig.convert("L")
@@ -231,6 +232,67 @@ def burning_layers(orig, dark, lit):
         full.paste(layer, (gx0, gy0))
         full.putalpha(ImageChops.multiply(full.getchannel("A"), alpha))
         save(full, f"main-{name}.webp", 88)
+    return front_mask
+
+
+# THE PAINTED BURN (art/in/beacons-main-burning.png, an edit of beacons-main.png on the same canvas:
+# every log and stone in the same place). It is cut to the SAME box and the SAME alpha as the cold
+# pyre, so the two can never slip against each other, and split into pieces the app fades in one
+# after another: the top of the crib (left half first: that is where it catches), then each course
+# going down. BURN = name, top, bottom of each piece in the 350px sprite; the first is split L/R.
+MAIN_BURNING = "beacons-main-burning.png"
+BURN = [("burn0", 0, 78), ("burn1", 78, 132), ("burn2", 132, 178), ("burn3", 178, 9999)]
+BURN_FEATHER = 9
+
+
+def grade_burning(burn, orig):
+    """The burning painting graded for the night scene: what glows keeps its full colour, wood near
+    the fire keeps most of its painted firelight, the stone platform sinks back into moonlight."""
+    import numpy as np
+    b = np.asarray(burn.convert("RGB")).astype(np.float32)
+    r, g, bl = b[..., 0], b[..., 1], b[..., 2]
+    # emissive: clearly warmer than it is blue, and bright
+    e = np.clip((r - bl - 55) / 110.0, 0, 1) * np.clip((r - 95) / 90.0, 0, 1)
+    h, w = r.shape
+    yy = np.linspace(0, 1, h)[:, None]
+    near = np.clip(1.0 - (yy - 0.05) / 0.75, 0, 1) ** 1.3          # firelight falls off down the pile
+    k = np.maximum(e, 0.62 * near * np.ones((1, w)))
+    night = b * np.array([0.52, 0.58, 0.78], dtype=np.float32)
+    out = night * (1 - k[..., None]) + b * k[..., None]
+    out = Image.fromarray(np.clip(out, 0, 255).astype("uint8")).convert("RGBA")
+    out.putalpha(orig.getchannel("A"))
+    return out
+
+
+def burn_pieces(burn, front_mask):
+    """Write the staged pieces of the burning pyre, and the same pieces of the top front log for
+    the overlay the app draws above the flame. Returns the file names in fade-in order."""
+    import numpy as np
+    w, h = burn.size
+    alpha = np.asarray(burn.getchannel("A")).astype(np.float32) / 255.0
+    fm = np.asarray(front_mask).astype(np.float32) / 255.0
+    ys = np.arange(h, dtype=np.float32)[:, None]
+    xs = np.arange(w, dtype=np.float32)[None, :]
+    f = float(BURN_FEATHER)
+    names = []
+    for name, y0, y1 in BURN:
+        band = np.clip((ys - (y0 - f / 2)) / f, 0, 1) if y0 > 0 else np.ones_like(ys)
+        band = band * (np.clip(((y1 + f / 2) - ys) / f, 0, 1) if y1 < h else 1.0)
+        parts = [(name, np.ones_like(xs))]
+        if name == "burn0":
+            # left of the crib first (the catch), the right joins as the fire runs across
+            left = np.clip((w * 0.52 - xs) / (w * 0.16), 0, 1)
+            parts = [("burn0l", left), ("burn0r", 1.0 - left)]
+        for pn, xm in parts:
+            m = band * xm
+            for suffix, mask in (("", alpha * m), ("-front", fm * m)):
+                if suffix and name != "burn0":
+                    continue
+                out = burn.copy()
+                out.putalpha(Image.fromarray((np.clip(mask, 0, 1) * 255).astype("uint8")))
+                save(out, f"main-{pn}{suffix}.webp", 90)
+            names.append(pn)
+    return names
 
 
 def save(im, name, q=86):
@@ -350,7 +412,14 @@ def build():
     msize = (540, int(main_o.height * 540 / main_o.width))
     save(main_dark.resize(msize, Image.LANCZOS), "main.webp", 90)
     save(main_lit.resize(msize, Image.LANCZOS), "main-lit.webp", 90)
-    burning_layers(main_o.resize(msize, Image.LANCZOS), main_dark.resize(msize, Image.LANCZOS), main_lit.resize(msize, Image.LANCZOS))
+    front_mask = burning_layers(main_o.resize(msize, Image.LANCZOS), main_dark.resize(msize, Image.LANCZOS), main_lit.resize(msize, Image.LANCZOS))
+    # The painted burn: same canvas as MAIN, so the SAME trim box and the SAME alpha.
+    raw = Image.open(os.path.join(SRC, MAIN)).convert("RGBA")
+    box = load_cut(MAIN).getchannel("A").point(lambda v: 255 if v > 8 else 0).getbbox()
+    burn_src = Image.open(os.path.join(SRC, MAIN_BURNING)).convert("RGBA")
+    assert burn_src.size == raw.size, "burning painting must be on the same canvas as the cold one"
+    burn = grade_burning(burn_src.crop(box), main_o).resize(msize, Image.LANCZOS)
+    burn_names = burn_pieces(burn, front_mask)
 
     hexc = lambda c: "#%02X%02X%02X" % tuple(c)
     lines = [
@@ -376,6 +445,16 @@ def build():
         "  require('../../assets/images/skins/beacons/main-gap1.webp'),",
         "  require('../../assets/images/skins/beacons/main-gap2.webp'),",
         "  require('../../assets/images/skins/beacons/main-gap3.webp'),",
+        "];",
+        "/** The PAINTED burn (art/in/beacons-main-burning.png) in the order it catches: top of the",
+        " *  crib left, top right, then each course going down. Stack them over BEACONS_MAIN. */",
+        "export const BEACONS_MAIN_BURN = [",
+    ] + ["  require('../../assets/images/skins/beacons/main-%s.webp')," % n for n in burn_names] + [
+        "];",
+        "/** The same first two pieces, cut to the top front log: for the overlay above the flame. */",
+        "export const BEACONS_MAIN_BURN_FRONT = [",
+        "  require('../../assets/images/skins/beacons/main-burn0l-front.webp'),",
+        "  require('../../assets/images/skins/beacons/main-burn0r-front.webp'),",
         "];",
         "",
         "export type BeaconSite = {",

@@ -21,6 +21,20 @@ export const BEACONS_MAIN_GLOW = [
   require('../../assets/images/skins/beacons/main-gap2.webp'),
   require('../../assets/images/skins/beacons/main-gap3.webp'),
 ];
+/** The PAINTED burn (art/in/beacons-main-burning.png) in the order it catches: top of the
+ *  crib left, top right, then each course going down. Stack them over BEACONS_MAIN. */
+export const BEACONS_MAIN_BURN = [
+  require('../../assets/images/skins/beacons/main-burn0l.webp'),
+  require('../../assets/images/skins/beacons/main-burn0r.webp'),
+  require('../../assets/images/skins/beacons/main-burn1.webp'),
+  require('../../assets/images/skins/beacons/main-burn2.webp'),
+  require('../../assets/images/skins/beacons/main-burn3.webp'),
+];
+/** The same first two pieces, cut to the top front log: for the overlay above the flame. */
+export const BEACONS_MAIN_BURN_FRONT = [
+  require('../../assets/images/skins/beacons/main-burn0l-front.webp'),
+  require('../../assets/images/skins/beacons/main-burn0r-front.webp'),
+];
 
 export type BeaconSite = {
   /** ground point on the painting, fractions of the image */
