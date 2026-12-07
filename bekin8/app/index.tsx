@@ -97,9 +97,9 @@ export default function Index() {
   };
 
   useEffect(() => {
-    // Android: the window resizes under the keyboard (adjustResize) and the screen scrolls,
-    // so the iOS translate-the-card trick is not needed. Worse, it fought the resize and
-    // could push the focused field out of view entirely.
+    // Android: the padding KeyboardAvoidingView shrinks the ScrollView and the screen scrolls,
+    // so the iOS translate-the-card trick is not needed. Worse, it fought that and could push
+    // the focused field out of view entirely.
     if (Platform.OS === "android") return;
 
     const onShow = (e: any) => {
@@ -201,8 +201,8 @@ export default function Index() {
         await setDoc(doc(db, "users", cred.user.uid), {
           uid: cred.user.uid,
           email: mail,
-          username: null,
-          hasUsername: false,
+          // No username fields here: one may already have been assigned in the background
+          // (lib/autoUsername), and writing null over it left users/{uid} disagreeing with Profiles.
           bonusPosts: 3,
           createdAt: serverTimestamp(),
           ...(await signupMeta("password")),
@@ -233,9 +233,16 @@ export default function Index() {
       Keyboard.dismiss();
       setGoogleLoading(true);
       await signInWithGoogle();
-      router.replace("/home");
+      // No navigation here: the Gate (app/_layout) routes every sign-in, and it is what carries a
+      // post or profile link tapped while signed out. Replacing here raced it and dropped the link.
     } catch (e: any) {
       if (e?.code === statusCodes.SIGN_IN_CANCELLED) return;
+      // The browser's versions of "cancelled" (closing the Google window is not an error).
+      if (e?.code === "auth/popup-closed-by-user" || e?.code === "auth/cancelled-popup-request") return;
+      if (e?.code === "auth/popup-blocked") {
+        setError("Your browser blocked the Google window. Allow pop-ups for this site, then try again.");
+        return;
+      }
       if (isCrossProviderCollision(e?.code)) {
         setError(CROSS_PROVIDER_COLLISION_MSG);
         return;
@@ -258,7 +265,7 @@ export default function Index() {
       // (most of whom have no other account) with account-linking advice before they saw the app.
       // Linking lives in Advanced Settings, and a real collision has its own message below.
       await signInWithApple();
-      router.replace("/home");
+      // The Gate routes it (see Google above).
     } catch (e: any) {
       if (e?.code === "ERR_REQUEST_CANCELED") return;
       if (isCrossProviderCollision(e?.code)) {
@@ -461,7 +468,10 @@ export default function Index() {
 
       <KeyboardAvoidingView
         style={{ flex: 1, backgroundColor: colors.bg }}
-        behavior={undefined}
+        // Android is edge-to-edge, so adjustResize no longer shrinks the window: pad for the
+        // keyboard here and the ScrollView below keeps the focused field in view. iOS uses the
+        // translate-the-card animation instead.
+        behavior={Platform.OS === "android" ? "padding" : undefined}
       >
         <StatusBar barStyle={isDark ? "light-content" : "dark-content"} />
         <SafeAreaView style={{ flex: 1 }}>
@@ -469,7 +479,7 @@ export default function Index() {
           <TouchableWithoutFeedback onPress={Platform.OS === "web" ? undefined : Keyboard.dismiss} accessible={false}>
             {Platform.OS === "android" ? (
               // Android: scrollable, so the card can never hang under the system nav bar,
-              // and adjustResize + ScrollView keeps the focused input visible while typing.
+              // and the padding KeyboardAvoidingView + ScrollView keeps the focused input visible.
               // The iOS translate-the-card animation stays iOS-only.
               <ScrollView
                 keyboardShouldPersistTaps="handled"

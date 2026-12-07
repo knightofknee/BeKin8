@@ -28,7 +28,10 @@ export function emitNotifyPermissionChange(): void {
 
 /** Returns true if notifications are (or become) granted. Shows the OS prompt if needed. */
 export async function ensureNotifyPermission(
-  reason: string = "Turn on notifications to get alerts for beacons, comments, and requests."
+  reason: string = "Turn on notifications to get alerts for beacons, comments, and requests.",
+  // A screen that has already explained and been tapped goes straight to the OS prompt: a second
+  // "Enable notifications?" on top of it is asking twice.
+  opts: { skipPrePrompt?: boolean } = {}
 ): Promise<boolean> {
   if (Platform.OS === "web") {
     // The web build can't receive push. Point people at the app instead of a dead permission flow.
@@ -39,7 +42,7 @@ export async function ensureNotifyPermission(
   if (perm.granted) return true;
 
   if (perm.canAskAgain) {
-    const ok = await new Promise<boolean>((resolve) =>
+    const ok = opts.skipPrePrompt ? true : await new Promise<boolean>((resolve) =>
       Alert.alert("Enable notifications?", reason, [
         { text: "Not now", style: "cancel", onPress: () => resolve(false) },
         { text: "Allow", onPress: () => resolve(true) },

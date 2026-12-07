@@ -39,9 +39,13 @@ import {
 import { useTheme } from '../providers/ThemeProvider';
 import { useOnline } from '../providers/NetworkProvider';
 import { formatTimeHHmmDisplay } from '../lib/beaconTime';
+import { ownerDay, ownerZoneLabel } from '../lib/beaconTz';
 import { useBeaconGoing } from '../lib/rsvp';
 import RsvpRallyActions from './RsvpRallyActions';
 import BeaconReminderSheet, { useMyReminder } from './BeaconReminderSheet';
+import UndoRow from './UndoRow';
+import { quoteOf, schedulePending, undoPending, usePendingUndo, useUndoOwner } from '../lib/pendingUndo';
+import { setBeaconMuted, useBeaconMuted } from '../lib/beaconMute';
 import HoloButton from './HoloButton';
 import TimePollSheet from './TimePollSheet';
 import { parseTimePoll, optionLabel, useTimeVotes, type TimePoll } from '../lib/timePoll';
@@ -180,7 +184,8 @@ const REACTION_EMOJIS = ['🔥', '❤️', '😂', '👍', '🎉', '😮'];
 type ChatComposerProps = {
   draftKey: string;
   sending: boolean;
-  onSend: (body: string) => void;
+  /** `restore` puts the words back in the box if the send fails, so nothing typed is lost. */
+  onSend: (body: string, restore: () => void) => void;
   onOpenGif: () => void;
   onFocusScroll: () => void;
   composerFocusedRef: React.MutableRefObject<boolean>;
@@ -223,7 +228,10 @@ const ChatComposer = React.memo(function ChatComposer({
     setCollapsed(true);
     if (saveTimer.current) clearTimeout(saveTimer.current);
     AsyncStorage.removeItem(draftKey).catch(() => {});
-    onSend(body);
+    onSend(body, () => {
+      setText((cur) => (cur.trim() ? cur : body));
+      persistDraft(body);
+    });
   };
 
   const remaining = CHAT_MESSAGE_MAX - text.length;
@@ -290,6 +298,8 @@ const ChatComposer = React.memo(function ChatComposer({
 
 export default function ChatRoom({ beaconId, maxHeight, onClose, style, targetMessageId, onViewProfile }: ChatRoomProps) {
   const { colors: tc } = useTheme();
+  const undoOwner = useUndoOwner();
+  const pendingUndo = usePendingUndo();
   const online = useOnline();
   const me = auth.currentUser;
   const { profile } = useAuth();
@@ -330,6 +340,8 @@ export default function ChatRoom({ beaconId, maxHeight, onClose, style, targetMe
   const [beaconTimeHHmm, setBeaconTimeHHmm] = useState<string | null>(null);
   const [reminderOpen, setReminderOpen] = useState(false);
   const myReminderAt = useMyReminder(beaconId);
+  const chatMuted = useBeaconMuted(beaconId);
+  const [muteBusy, setMuteBusy] = useState(false);
   const [ownerName, setOwnerName] = useState<string>('');
   const [ownerUid, setOwnerUid] = useState<string>('');
   const [attendeesOpen, setAttendeesOpen] = useState(false);
@@ -441,7 +453,7 @@ export default function ChatRoom({ beaconId, maxHeight, onClose, style, targetMe
 
         const stMs = getMillis(data?.startAt);
         if (stMs) {
-          const d = new Date(stMs);
+          const d = ownerDay(stMs); // the owner's day, wherever I am (lib/beaconTz)
           setStartLabel(
             d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })
           );
@@ -449,7 +461,11 @@ export default function ChatRoom({ beaconId, maxHeight, onClose, style, targetMe
           setStartLabel('');
         }
 
-        setTimeLabel(formatTimeHHmmDisplay(data?.timeHHmm));
+        {
+          const clock = formatTimeHHmmDisplay(data?.timeHHmm);
+          const zone = stMs ? ownerZoneLabel(stMs, data?.tz) : '';
+          setTimeLabel(clock && zone ? `${clock} ${zone}` : clock);
+        }
         setTimePoll(parseTimePoll(data?.timePoll));
         setBeaconDayMs(stMs || 0);
         // An open vote has no time yet (its startAt is only the first option).
@@ -644,7 +660,7 @@ export default function ChatRoom({ beaconId, maxHeight, onClose, style, targetMe
   const audienceCopy = () =>
     beaconAudienceRef.current.length ? { audienceUids: beaconAudienceRef.current } : {};
 
-  const handleSendBody = useCallback((body: string) => {
+  const handleSendBody = useCallback((body: string, restore?: () => void) => {
     press();
     const meNow = auth.currentUser;
     if (!meNow) return;
@@ -667,13 +683,15 @@ export default function ChatRoom({ beaconId, maxHeight, onClose, style, targetMe
           createdAt: serverTimestamp(),
           ...(expiresAt ? { expiresAt } : {}),
         }).catch(() => {
-          Alert.alert('Send failed', 'Please try again.');
+          restore?.();
+          Alert.alert('Send failed', 'Your message is back in the box. Please try again.');
         });
 
         pendingScrollRef.current = true;
         stickToEndUntilRef.current = Date.now() + 2500;
       } catch {
-        Alert.alert('Send failed', 'Please try again.');
+        restore?.();
+        Alert.alert('Send failed', 'Your message is back in the box. Please try again.');
       } finally {
         setSending(false);
       }
@@ -763,23 +781,27 @@ export default function ChatRoom({ beaconId, maxHeight, onClose, style, targetMe
 
   const handleDelete = (msg: ChatMessage) => {
     setMenuFor(null);
+    // Asks, then the message turns into an Undo row and is only deleted when the chat closes
+    // (lib/pendingUndo; Brian 2026-12-06: deletes of my own writing confirm AND undo).
     Alert.alert(
       'Delete message?',
-      'Are you sure you want to delete this message?',
+      undefined,
       [
         { text: 'Cancel', style: 'cancel' },
         {
           text: 'Delete',
           style: 'destructive',
-          onPress: async () => {
+          onPress: () => {
             warning();
             const uid = auth.currentUser?.uid;
             if (!uid || msg.authorUid !== uid) return;
-            try {
-              await deleteDoc(doc(db, 'Beacons', beaconId, 'ChatMessages', msg.id));
-            } catch (e: any) {
-              Alert.alert('Delete failed', e?.message ?? 'Please try again.');
-            }
+            const bid = beaconId;
+            schedulePending(`chat:${bid}/${msg.id}`, {
+              label: `Deleted ${quoteOf(msg.text, msg.kind === 'gif' ? 'GIF' : 'message')}`,
+              owner: undoOwner,
+              failTitle: 'Delete failed',
+              commit: () => deleteDoc(doc(db, 'Beacons', bid, 'ChatMessages', msg.id)),
+            });
           },
         },
       ]
@@ -850,20 +872,44 @@ export default function ChatRoom({ beaconId, maxHeight, onClose, style, targetMe
       <View style={[styles.slimHeader, { borderBottomColor: tc.border, backgroundColor: tc.headerBg }]}>
         <View style={[styles.headerSide, { alignItems: 'flex-start' }]}>
           {!!ownerUid && (
-            <Pressable
-              onPress={() => { tap(); setReminderOpen(true); }}
-              hitSlop={8}
-              style={({ pressed }) => [
-                styles.bellBtn,
-                { backgroundColor: myReminderAt ? tc.primary : tc.inputBg, borderColor: myReminderAt ? tc.primary : tc.border },
-                pressed && { opacity: 0.8 },
-              ]}
-              accessibilityRole="button"
-              accessibilityLabel={myReminderAt ? 'Reminder set. Tap to change it' : 'Add a reminder for this beacon'}
-            >
-              <Ionicons name={myReminderAt ? 'notifications' : 'notifications-outline'} size={16} color={myReminderAt ? '#fff' : tc.text} />
-              <Text style={[styles.bellTxt, { color: myReminderAt ? '#fff' : tc.text }]}>{myReminderAt ? 'Set' : 'Remind'}</Text>
-            </Pressable>
+            // Remind (bell) and Mute (speaker), side by side as icons (Brian, 2026-12-06). Filled
+            // means on: a reminder is set / this chat is muted.
+            <View style={styles.iconPair}>
+              <Pressable
+                onPress={() => { tap(); setReminderOpen(true); }}
+                hitSlop={4}
+                style={({ pressed }) => [
+                  styles.iconBtn,
+                  { backgroundColor: myReminderAt ? tc.primary : tc.inputBg, borderColor: myReminderAt ? tc.primary : tc.border },
+                  pressed && { opacity: 0.8 },
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel={myReminderAt ? 'Reminder set. Tap to change it' : 'Remind me'}
+              >
+                <Ionicons name={myReminderAt ? 'notifications' : 'notifications-outline'} size={18} color={myReminderAt ? '#fff' : tc.text} />
+              </Pressable>
+              <Pressable
+                onPress={() => {
+                  if (!beaconId || muteBusy) return;
+                  selection();
+                  setMuteBusy(true);
+                  setBeaconMuted(beaconId, !chatMuted)
+                    .catch(() => Alert.alert("That didn't save", 'Check your connection and try again.'))
+                    .finally(() => setMuteBusy(false));
+                }}
+                hitSlop={4}
+                style={({ pressed }) => [
+                  styles.iconBtn,
+                  { backgroundColor: chatMuted ? tc.primary : tc.inputBg, borderColor: chatMuted ? tc.primary : tc.border },
+                  pressed && { opacity: 0.8 },
+                ]}
+                accessibilityRole="switch"
+                accessibilityState={{ checked: chatMuted }}
+                accessibilityLabel={chatMuted ? 'Chat muted. Tap to unmute' : 'Mute this chat'}
+              >
+                <Ionicons name={chatMuted ? 'volume-mute' : 'volume-high-outline'} size={18} color={chatMuted ? '#fff' : tc.text} />
+              </Pressable>
+            </View>
           )}
         </View>
         <View style={styles.headerMid}>
@@ -927,7 +973,7 @@ export default function ChatRoom({ beaconId, maxHeight, onClose, style, targetMe
           </Text>
           {(msgTruncated || msgExpanded) && (
             <Pressable onPress={() => setMsgExpanded((v) => !v)} hitSlop={6}>
-              <Text style={[styles.beaconMsgToggle, { color: tc.primary }]}>{msgExpanded ? 'See less' : 'See more'}</Text>
+              <Text style={[styles.beaconMsgToggle, { color: tc.primary }]}>{msgExpanded ? 'Show less' : 'Read more'}</Text>
             </Pressable>
           )}
         </View>
@@ -1073,6 +1119,7 @@ export default function ChatRoom({ beaconId, maxHeight, onClose, style, targetMe
               )}
             </View>
           }
+          extraData={pendingUndo}
           renderItem={({ item, index }) => {
             // The beacon header already says "Beacon from X", so a "put out the beacon" row is just
             // noise (and doubled up on an off/on/off). Hide any that were written before.
@@ -1090,6 +1137,16 @@ export default function ChatRoom({ beaconId, maxHeight, onClose, style, targetMe
                 </Text>
               </View>
             ) : null;
+
+            const held = pendingUndo.get(`chat:${beaconId}/${item.id}`);
+            if (held) {
+              return (
+                <>
+                  {dayDivider}
+                  <UndoRow label={held.label} onUndo={() => undoPending(`chat:${beaconId}/${item.id}`)} style={{ paddingHorizontal: 12 }} />
+                </>
+              );
+            }
 
             if (item.type === 'system') {
               const isRsvp = item.subtype === 'im-in';
@@ -1467,8 +1524,8 @@ const styles = StyleSheet.create({
   // Fixed-width sides (Remind | RSVP / Rally) and the title block between them.
   headerSide: { width: 92, justifyContent: 'center' },
   headerMid: { flex: 1, alignItems: 'center', paddingHorizontal: 6 },
-  bellBtn: { flexDirection: 'row', alignItems: 'center', gap: 4, borderWidth: 1, borderRadius: 999, paddingHorizontal: 9, paddingVertical: 6 },
-  bellTxt: { fontSize: 13, fontWeight: '800' },
+  iconPair: { flexDirection: 'row', gap: 8 },
+  iconBtn: { width: 38, height: 38, borderRadius: 19, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
   headerTitle: {
     fontSize: 15,
     fontWeight: '800',

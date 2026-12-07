@@ -1,0 +1,95 @@
+diff --git a/node_modules/react-native-svg/android/src/main/java/com/horcrux/svg/GroupView.java b/node_modules/react-native-svg/android/src/main/java/com/horcrux/svg/GroupView.java
+index 1c90e0a..9fb0edd 100644
+--- a/node_modules/react-native-svg/android/src/main/java/com/horcrux/svg/GroupView.java
++++ b/node_modules/react-native-svg/android/src/main/java/com/horcrux/svg/GroupView.java
+@@ -31,7 +31,6 @@ class GroupView extends RenderableView {
+   @Nullable ReadableMap mFont;
+   private GlyphContext mGlyphContext;
+   private Bitmap mLayerBitmap;
+-  private Canvas mLayerCanvas;
+   private final Paint mLayerPaint;
+ 
+   public GroupView(ReactContext reactContext) {
+@@ -95,22 +94,22 @@ class GroupView extends RenderableView {
+     final GroupView self = this;
+     final RectF groupRect = new RectF();
+ 
+-    if (mOpacity != 1) {
+-      if (mLayerBitmap == null) {
+-        mLayerBitmap =
+-            Bitmap.createBitmap(canvas.getWidth(), canvas.getHeight(), Bitmap.Config.ARGB_8888);
+-        mLayerCanvas = new Canvas(mLayerBitmap);
+-      } else {
+-        mLayerBitmap.recycle();
+-        mLayerBitmap =
+-            Bitmap.createBitmap(canvas.getWidth(), canvas.getHeight(), Bitmap.Config.ARGB_8888);
+-        mLayerCanvas.setBitmap(mLayerBitmap);
+-      }
++    // BeKin patch: decide "layered" ONCE per draw and keep the layer canvas/bitmap local. The
++    // original re-read mOpacity at the end and kept the canvas in a field, so an opacity that
++    // changed between 1 and not-1 during a draw (animated <G opacity>) called restore() on the
++    // real canvas with no matching save: "Underflow in restore" crashed the app on Android.
++    final float layerOpacity = mOpacity;
++    final boolean layered = layerOpacity != 1;
++    final Canvas layerCanvas;
++    Bitmap layerBitmap = null;
++    if (layered) {
++      layerBitmap =
++          Bitmap.createBitmap(canvas.getWidth(), canvas.getHeight(), Bitmap.Config.ARGB_8888);
++      layerCanvas = new Canvas(layerBitmap);
+       // Copy current matrix from original canvas
+-      mLayerCanvas.save();
+-      mLayerCanvas.setMatrix(canvas.getMatrix());
++      layerCanvas.setMatrix(canvas.getMatrix());
+     } else {
+-      mLayerCanvas = canvas;
++      layerCanvas = canvas;
+     }
+ 
+     elements = new ArrayList<>();
+@@ -129,15 +128,15 @@ class GroupView extends RenderableView {
+           ((RenderableView) node).mergeProperties(self);
+         }
+ 
+-        int count = node.saveAndSetupCanvas(mLayerCanvas, mCTM);
+-        node.render(mLayerCanvas, paint, opacity);
++        int count = node.saveAndSetupCanvas(layerCanvas, mCTM);
++        node.render(layerCanvas, paint, opacity);
+         RectF r = node.getClientRect();
+ 
+         if (r != null) {
+           groupRect.union(r);
+         }
+ 
+-        node.restoreCanvas(mLayerCanvas, count);
++        node.restoreCanvas(layerCanvas, count);
+ 
+         if (node instanceof RenderableView) {
+           ((RenderableView) node).resetProperties();
+@@ -167,16 +166,19 @@ class GroupView extends RenderableView {
+       }
+     }
+ 
+-    if (mOpacity != 1) {
+-      // Restore copied canvas and temporary reset original canvas matrix to draw bitmap 1:1
+-      mLayerCanvas.restore();
++    if (layered) {
++      // Temporarily reset the original canvas matrix to draw the bitmap 1:1. The previous frame's
++      // bitmap is recycled only now, after this frame recorded its own (the display list of the
++      // previous frame has been replaced by then).
+       int saveCount = canvas.save();
+       canvas.setMatrix(null);
+-      mLayerPaint.setAlpha((int) (mOpacity * 255));
+-      if (mLayerBitmap != null) {
+-        canvas.drawBitmap(mLayerBitmap, 0, 0, mLayerPaint);
+-      }
++      mLayerPaint.setAlpha((int) (layerOpacity * 255));
++      canvas.drawBitmap(layerBitmap, 0, 0, mLayerPaint);
+       canvas.restoreToCount(saveCount);
++      if (mLayerBitmap != null && mLayerBitmap != layerBitmap) {
++        mLayerBitmap.recycle();
++      }
++      mLayerBitmap = layerBitmap;
+     }
+     this.setClientRect(groupRect);
+     popGlyphContext();

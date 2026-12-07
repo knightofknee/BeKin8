@@ -1,6 +1,6 @@
-// app/home.tsx
+// app/(tabs)/home.tsx
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { getMillis } from '../lib/millis';
+import { getMillis } from '../../lib/millis';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   View,
@@ -25,36 +25,36 @@ import {
 } from 'react-native';
 import { WEB_WHITE_KNOB } from '@/components/ui/webSwitch';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
-import BeaconStructure from '../components/BeaconStructure';
-import { BeaconPyreFront } from '../components/structures/BeaconPyre';
-import BeaconScene from '../components/BeaconScene';
-import BeaconFire from '../components/BeaconFireSkia';
-import BeaconLighthouseBeam from '../components/BeaconLighthouseBeam';
-import BeaconSearchlightBeam from '../components/BeaconSearchlightBeam';
-import BeaconStormBolt from '../components/BeaconStormBolt';
-import BeaconSmokeSignal from '../components/BeaconSmokeSignal';
-import BeaconFireworks from '../components/BeaconFireworks';
-import BeaconSkyLanterns from '../components/BeaconSkyLanterns';
-import BeaconEmberColumn from '../components/BeaconEmberColumn';
-import BeaconPrintFire from '../components/BeaconPrintFire';
-import BeaconBonfireFlame from '../components/BeaconBonfireFlame';
-import StylePreview from '../components/StylePreview';
-import StokeModal from '../components/StokeModal';
-import type { ScenePerson } from '../components/scenes/BeaconsScene';
-import { enableDefaultNotifyFlags, goingNames, useBeaconGoing } from '../lib/rsvp';
-import { useUnreadCount } from '../lib/chatRead';
-import { useUnreadActivity } from '../lib/activity';
+import BeaconStructure from '../../components/BeaconStructure';
+import { BeaconPyreFront } from '../../components/structures/BeaconPyre';
+import BeaconScene from '../../components/BeaconScene';
+import BeaconFire from '../../components/BeaconFireSkia';
+import BeaconLighthouseBeam from '../../components/BeaconLighthouseBeam';
+import BeaconSearchlightBeam from '../../components/BeaconSearchlightBeam';
+import BeaconStormBolt from '../../components/BeaconStormBolt';
+import BeaconSmokeSignal from '../../components/BeaconSmokeSignal';
+import BeaconFireworks from '../../components/BeaconFireworks';
+import BeaconSkyLanterns from '../../components/BeaconSkyLanterns';
+import BeaconEmberColumn from '../../components/BeaconEmberColumn';
+import BeaconPrintFire from '../../components/BeaconPrintFire';
+import BeaconBonfireFlame from '../../components/BeaconBonfireFlame';
+import StylePreview from '../../components/StylePreview';
+import StokeModal from '../../components/StokeModal';
+import type { ScenePerson } from '../../components/scenes/BeaconsScene';
+import { enableDefaultNotifyFlags, goingNames, useBeaconGoing } from '../../lib/rsvp';
+import { useUnreadCount } from '../../lib/chatRead';
+import { useUnreadActivity } from '../../lib/activity';
 // Centerpiece fire is the GPU Skia shader. The original SVG flame it was A/B'd against is gone:
 // the flag had been pinned on for every skin built since, so the SVG path was unreachable code
 // that still carried three rules-of-hooks violations.
 // Skia (GPU shader) smoke, drop-in for the old SVG BeaconSmoke. Revert by swapping this import
 // back to '../components/BeaconSmoke' (kept in the repo as the no-native-dep fallback).
-import BeaconSmoke from '../components/BeaconSmokeSkia';
-import { getSkin, DEFAULT_SKIN_ID, BEACON_SKINS } from '../lib/beaconSkins';
-import { getBeaconSkinId, setBeaconSkinId, onBeaconSkinChange } from '../lib/beaconSkinPref';
+import BeaconSmoke from '../../components/BeaconSmokeSkia';
+import { getSkin, DEFAULT_SKIN_ID, BEACON_SKINS } from '../../lib/beaconSkins';
+import { getBeaconSkinId, setBeaconSkinId, onBeaconSkinChange } from '../../lib/beaconSkinPref';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useIsFocused } from '@react-navigation/native';
-import { auth, db } from '../firebase.config';
+import { auth, db } from '../../firebase.config';
 import {
   collection,
   deleteField,
@@ -69,17 +69,17 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import ChatRoom from '../components/ChatRoom';
-import FriendsBeaconsList, { FriendBeacon } from '../components/FriendsBeaconsList';
-import FriendPickerSheet from '../components/FriendPickerSheet';
-import { friendLabel, useFriends } from '../lib/useFriends';
+import ChatRoom from '../../components/ChatRoom';
+import FriendsBeaconsList, { FriendBeacon } from '../../components/FriendsBeaconsList';
+import FriendPickerSheet from '../../components/FriendPickerSheet';
+import { friendLabel, useFriends } from '../../lib/useFriends';
 import BottomBar from '@/components/BottomBar';
 import { SCREEN_PAD } from '@/components/ui/layout';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
-import { syncPushTokenIfGranted, ensurePushPermissionsAndToken } from '../lib/push';
+import { syncPushTokenIfGranted, ensurePushPermissionsAndToken } from '../../lib/push';
 import * as Notifications from 'expo-notifications';
-import { usePrefetchBeaconMessages } from '../lib/prefetchBeaconMessages';
-import { beaconExpiry, beaconStillLive, buildTimeHHmm, parseTimeHHmm, formatTimeHHmmDisplay } from '../lib/beaconTime';
+import { usePrefetchBeaconMessages } from '../../lib/prefetchBeaconMessages';
+import { beaconExpiry, beaconStillLive, buildTimeHHmm, parseTimeHHmm, formatTimeHHmmDisplay } from '../../lib/beaconTime';
 import {
   MAX_TIME_OPTIONS,
   newOptionId,
@@ -90,32 +90,35 @@ import {
   sortOptions,
   type TimeOption,
   type TimePoll,
-} from '../lib/timePoll';
-import { useAuth } from '../providers/AuthProvider';
-import { useTheme } from '../providers/ThemeProvider';
-import { useOnline } from '../providers/NetworkProvider';
-import { tap, press, selection, success, warning } from '../utils/haptics';
-import TutorialResumeBanner from '../components/tutorial/TutorialResumeBanner';
-import BeaconShareSheet from '../components/BeaconShareSheet';
-import LightConfirm, { type LightAsk } from '../components/LightConfirm';
-import { beaconWhen, getBeaconShareUrl } from '../lib/beaconShare';
-import { onTourShare } from '../lib/tourShare';
-import { ensureAutoUsername } from '../lib/autoUsername';
-import { track } from '../lib/analytics';
-import WackyWednesday from '../components/WackyWednesday';
-import { useSetupTour, makeWelcomeBeaconStep, makeFinaleStep, setFinaleBeacon, finaleIsFirstRun, onSetupComplete, JOINED_MESSAGE, WELCOME_BEACON_ID, FINALE_ID, type WelcomeBeaconCtx } from '../components/tutorial/setupTour';
-import SetupComplete from '../components/SetupComplete';
-import { useTour, useTourTarget } from '../providers/TourProvider';
-import { useOnboarding } from '../providers/OnboardingProvider';
-import { getSeen, setSeen } from '../lib/tutorialFlags';
-import { DEV_SETUP } from '../lib/devFresh';
-import { onHelpHint } from '../lib/helpHint';
-import PulseRing from '../components/tutorial/PulseRing';
-import { getTourOffer, setTourOffer, inviteArrivalSettled, tomorrowMs, type TourOffer } from '../lib/tourOffer';
-import { ensureNotifyPermission } from '../lib/notifyPermission';
-import { useFireSound } from '../lib/useFireSound';
-import { getFireSoundEnabled, setFireSoundEnabled, onFireSoundChange } from '../lib/fireSoundPref';
-import { needsVerification } from '../lib/emailVerification';
+} from '../../lib/timePoll';
+import { useAuth } from '../../providers/AuthProvider';
+import { useTheme } from '../../providers/ThemeProvider';
+import { useOnline } from '../../providers/NetworkProvider';
+import { tap, press, selection, success, warning } from '../../utils/haptics';
+import TutorialResumeBanner from '../../components/tutorial/TutorialResumeBanner';
+import BeaconShareSheet from '../../components/BeaconShareSheet';
+import LightConfirm, { type LightAsk } from '../../components/LightConfirm';
+import { beaconWhen, getBeaconShareUrl } from '../../lib/beaconShare';
+import { onTourShare } from '../../lib/tourShare';
+import { ensureAutoUsername } from '../../lib/autoUsername';
+import { track } from '../../lib/analytics';
+import { goTab } from '../../lib/nav';
+import { localZoneName } from '../../lib/beaconTz';
+import WackyWednesday from '../../components/WackyWednesday';
+import { useSetupTour, makeWelcomeBeaconStep, makeFinaleStep, setFinaleBeacon, finaleIsFirstRun, onSetupComplete, JOINED_MESSAGE, WELCOME_BEACON_ID, FINALE_ID, type WelcomeBeaconCtx } from '../../components/tutorial/setupTour';
+import SetupComplete from '../../components/SetupComplete';
+import { useTour, useTourTarget } from '../../providers/TourProvider';
+import { useOnboarding } from '../../providers/OnboardingProvider';
+import { getSeen, setSeen } from '../../lib/tutorialFlags';
+import { openedByNotification } from '../../lib/launchFlags';
+import { DEV_SETUP } from '../../lib/devFresh';
+import { onHelpHint } from '../../lib/helpHint';
+import PulseRing from '../../components/tutorial/PulseRing';
+import { getTourOffer, setTourOffer, inviteArrivalSettled, tomorrowMs, type TourOffer } from '../../lib/tourOffer';
+import { ensureNotifyPermission } from '../../lib/notifyPermission';
+import { useFireSound } from '../../lib/useFireSound';
+import { getFireSoundEnabled, setFireSoundEnabled, onFireSoundChange } from '../../lib/fireSoundPref';
+import { useVerifyBannerShown } from '../../components/VerifyEmailGate';
 
 // --- date helpers ---
 function startOfDay(d: Date) {
@@ -193,7 +196,7 @@ type FriendGroup = {
 
 export default function HomeScreen() {
   const router = useRouter();
-  const params = useLocalSearchParams<{ beaconId?: string; messageId?: string }>();
+  const params = useLocalSearchParams<{ beaconId?: string; messageId?: string; arrive?: string }>();
   const { profile, user } = useAuth();
   const { colors } = useTheme();
   const online = useOnline();
@@ -295,6 +298,7 @@ export default function HomeScreen() {
   const { startSetup, startWelcome } = useSetupTour();
   // Welcome step 1's local practice light (see the Onboarding section below).
   const [practiceLit, setPracticeLit] = useState(false);
+  const verifyBannerShown = useVerifyBannerShown();
   // Who has answered the practice light so far (sample friends, local only).
   const [practiceAnswered, setPracticeAnswered] = useState<string[]>([]);
   const onWelcomeBeacon = isActive && currentStepId === WELCOME_BEACON_ID;
@@ -427,6 +431,8 @@ export default function HomeScreen() {
     // not the render's isActive: a light started from the tour's last step ends the tour first.)
     // The last step is real, so its light does ask (tourScopedRef).
     if (tourScopedRef.current) return;
+    // The web build has no push: this offered a permission that can only ever come back declined.
+    if (Platform.OS === 'web') return;
     try {
       const perm = await Notifications.getPermissionsAsync();
       // 'granted' is true on iOS once allowed. On Android the boolean is the
@@ -482,12 +488,21 @@ export default function HomeScreen() {
     const bid = params.beaconId;
     if (!bid) return;
     const mid = params.messageId || undefined;
+    // A link just made this person the owner's friend (app/_layout arriveAtBeacon). The beacon
+    // only becomes readable once the server has added them to its audience, so a refusal in the
+    // first seconds means "not yet", not "gone": keep trying before saying anything.
+    const arriving = params.arrive === '1';
     // Clear the params so they don't re-trigger
-    router.setParams({ beaconId: undefined as any, messageId: undefined as any });
+    router.setParams({ beaconId: undefined as any, messageId: undefined as any, arrive: undefined as any });
     // Fetch beacon data and open modal
     (async () => {
       try {
-        const snap = await getDoc(doc(db, 'Beacons', bid));
+        let snap = await getDoc(doc(db, 'Beacons', bid)).catch((e) => { if (!arriving || e?.code !== 'permission-denied') throw e; return null; });
+        for (let i = 0; !snap && i < 8; i++) {
+          await new Promise((r) => setTimeout(r, 1000));
+          snap = await getDoc(doc(db, 'Beacons', bid)).catch((e) => { if (i === 7 || e?.code !== 'permission-denied') throw e; return null; });
+        }
+        if (!snap) throw new Error('not-readable');
         if (!snap.exists()) {
           if (__DEV__) console.warn('Beacon deep link: doc not found', bid);
           Alert.alert('Beacon unavailable', 'This beacon is no longer active.');
@@ -512,12 +527,14 @@ export default function HomeScreen() {
           message: d?.message || '',
         });
         setSelectedBeaconMessageId(mid);
-      } catch (err) {
+      } catch (err: any) {
         if (__DEV__) console.warn('Beacon deep link: fetch failed', bid, err);
-        Alert.alert('Beacon unavailable', 'This beacon is no longer active.');
+        // No connection is not "gone": saying the beacon ended sent people away from a live one.
+        if (err?.code === 'unavailable' || !online) Alert.alert("Couldn't open the beacon", 'Check your connection and try again.');
+        else Alert.alert('Beacon unavailable', 'This beacon is no longer active.');
       }
     })();
-  }, [params.beaconId, params.messageId]);
+  }, [params.beaconId, params.messageId, params.arrive]);
 
   // Friend groups state for scheduler
   const optsRestoredRef = useRef(false);
@@ -804,6 +821,9 @@ export default function HomeScreen() {
             }
           : prev
       );
+    }, () => {
+      // Deleted, or I am no longer in its audience: the read is refused rather than "not found".
+      // Without a handler that was an uncaught listener error; the chat itself shows what it can.
     });
     return () => unsub();
   }, [selectedBeacon?.id]);
@@ -1135,9 +1155,10 @@ export default function HomeScreen() {
         const uid = auth.currentUser?.uid;
         const offer = uid ? await getTourOffer(uid) : { state: 'none' as const };
         if (cancelled) return;
-        setSeen('beacon_intro');
+        // beacon_intro is marked when the tour really starts (below), so a launch where it never
+        // got to start (a notification came first) shows it next time.
         if (offer.state === 'none') setPendingAutoStart(true);
-        else setTourOffer_(offer);
+        else { setSeen('beacon_intro'); setTourOffer_(offer); }
       } else {
         const uid = auth.currentUser?.uid;
         if (uid) getTourOffer(uid).then((o) => !cancelled && setTourOffer_(o));
@@ -1146,8 +1167,10 @@ export default function HomeScreen() {
     return () => {
       cancelled = true;
     };
+    // params.beaconId: a launch that opened a beacon returns early above; decide once it clears,
+    // or neither the tour nor a stored tour offer was looked at until the next launch.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [onboarding.loaded]);
+  }, [onboarding.loaded, params.beaconId]);
 
   // Ask once they have had TOUR_OFFER_AFTER_MS on Home with no chat, sheet or tour in the way (the
   // clock restarts whenever one opens). "Later" asks again from the next day; "Stop asking" ends it.
@@ -1185,13 +1208,17 @@ export default function HomeScreen() {
 
   // Start the auto-shown tour only once Home's content (hence the spotlight targets) is mounted,
   // i.e. after isLit resolves.
+  // A notification this launch goes first: no tour now, it shows next launch (lib/launchFlags).
+  // Someone who went to another tab before it was ready gets it when they come back to Home.
   useEffect(() => {
-    if (pendingAutoStart && isLit !== null && usernameReady) {
-      setPendingAutoStart(false);
-      beginWelcome(false);
-    }
+    if (!pendingAutoStart || isLit === null || !usernameReady) return;
+    if (openedByNotification()) { setPendingAutoStart(false); return; }
+    if (!isFocused) return;
+    setPendingAutoStart(false);
+    setSeen('beacon_intro');
+    beginWelcome(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingAutoStart, isLit, usernameReady]);
+  }, [pendingAutoStart, isLit, usernameReady, isFocused]);
 
   // Anyone with a friend should have notifications on: otherwise a friend's beacon never reaches
   // them (receivers who skip the tour and never light a beacon were never asked). Once they have a
@@ -1203,7 +1230,9 @@ export default function HomeScreen() {
   const hasFriend = onboarding.steps.find((st) => st.key === 'friend')?.done ?? false;
   const notifSettled = onboarding.steps.find((st) => st.key === 'notifications')?.done ?? true;
   useEffect(() => {
-    if (!onboarding.loaded || !hasFriend || notifSettled || isActive || pendingAutoStart) return;
+    // isFocused: Home stays mounted under the other tabs; never ask over Friends or Feed.
+    // Nor over an open beacon chat (someone a link just dropped into one), the options sheet or Share.
+    if (!onboarding.loaded || !hasFriend || notifSettled || isActive || pendingAutoStart || !isFocused || selectedBeacon || optionsOpen || shareOpen) return;
     let cancelled = false;
     const t = setTimeout(async () => {
       try {
@@ -1227,7 +1256,7 @@ export default function HomeScreen() {
       cancelled = true;
       clearTimeout(t);
     };
-  }, [onboarding.loaded, hasFriend, notifSettled, isActive, pendingAutoStart]);
+  }, [onboarding.loaded, hasFriend, notifSettled, isActive, pendingAutoStart, isFocused, !!selectedBeacon, optionsOpen, shareOpen]);
 
   // Track keyboard visibility so the options sheet can drop its home-indicator padding while
   // typing, keeps the Save/Cancel row tight to the keyboard's Done bar.
@@ -1293,7 +1322,11 @@ export default function HomeScreen() {
     groups.filter((g) => selectedGroupIds.includes(g.id)).forEach((g) => g.memberUids.forEach((u) => set.add(u)));
     return Array.from(set);
   };
-  const sentTo = (uid: string): number => (notifySent[uid] ?? []).filter((t) => t > Date.now() - 24 * 3_600_000).length;
+  // Calendar days, like the server (Brian, 2026-12-06): the count resets at my midnight.
+  const sentTo = (uid: string): number => {
+    const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
+    return (notifySent[uid] ?? []).filter((t) => t >= midnight.getTime()).length;
+  };
   /** Where this selection stands against the limit. */
   const limitState = () => {
     const uids = audienceUids();
@@ -1317,6 +1350,16 @@ export default function HomeScreen() {
     return lines.join('\n\n');
   };
   const SEES_AND_NOTIFIED = 'WILL SEE IT AND GET A NOTIFICATION';
+  const noFriendsAsk = (): LightAsk => ({
+    title: 'Light your beacon?',
+    people: [],
+    lines: [
+      "You don't have any friends on BeKin yet, so nobody will see it or get a notification.",
+      'Add a friend on the Friends tab and your next beacon reaches them.',
+    ],
+    // Closes Beacon options too, when the light came from there.
+    alt: { label: 'Add a friend', onPress: () => { setLightAsk(null); setOptionsOpen(false); goTab('/friends'); } },
+  });
   const describeAudience = (forDay?: Date): LightAsk => {
     const me = auth.currentUser?.uid;
     const testId = me ? `${me}__tutorial_test` : null;
@@ -1348,16 +1391,10 @@ export default function HomeScreen() {
       }
     }
     // No friends on BeKin yet: nobody in the app will see it, so don't claim "all your friends
-    // will". Lighting it is still worth it, because it can be shared out (the share sheet opens).
-    if (onboarding.loaded && !onboarding.hasAnyFriend) {
-      return {
-        title: 'Light your beacon?',
-        people: [],
-        lines: [
-          "You don't have friends on BeKin yet, so nobody will see it in the app. Light it, then share it: people can open a web page and RSVP there, no app needed.",
-        ],
-      };
-    }
+    // will". Every light is confirmed, this one too (Brian, 2026-12-06): it says why nobody will hear
+    // about it and points at the Friends tab. Lighting anyway still works (the share sheet follows,
+    // for texting it to people).
+    if (onboarding.loaded && !onboarding.hasAnyFriend) return noFriendsAsk();
     // Only Brian, through the "Add Brian" button: he can see it, nobody of the user's own can.
     if (onboarding.loaded && onboarding.onlyStarterFriend) {
       return {
@@ -1630,6 +1667,9 @@ export default function HomeScreen() {
                   message: plannedNote || DEFAULT_BEACON_MESSAGE,
                   details: plannedNote || DEFAULT_BEACON_MESSAGE,
                   active: true,
+                  tzOffsetMin: new Date().getTimezoneOffset(),
+                  // The zone's name, so a friend elsewhere reads "7:00 PM CST" (lib/beaconTz).
+                  ...(localZoneName() ? { tz: localZoneName() } : {}),
                   scheduled: true,
                   createdAt: Timestamp.now(),
                   updatedAt: serverTimestamp(),
@@ -1716,12 +1756,6 @@ export default function HomeScreen() {
             : ['Friends stop seeing it. Relight it the same day and its chat and RSVPs are still there.'],
         run: performBeaconToggle,
       });
-      return;
-    }
-    // Nobody on BeKin to tell: there is nothing to confirm, so just light it. (The share sheet
-    // follows; it used to be a "nobody will see it" confirm, then the sheet, then a third ask.)
-    if (onboarding.loaded && !onboarding.hasAnyFriend) {
-      performBeaconToggle();
       return;
     }
     // First beacon lit AFTER the first tour: confirm who will see it, once. This is what warns a user
@@ -1860,6 +1894,10 @@ export default function HomeScreen() {
             // Saving is saving: it never lights the beacon, vote or not. Friends vote once it is lit.
             // Only the "Light it now" button (lightNow) writes it lit.
             active: lightNow,
+            // Whose midnight the per-friend notification limit resets at (functions/src/index.ts).
+            tzOffsetMin: new Date().getTimezoneOffset(),
+                  // The zone's name, so a friend elsewhere reads "7:00 PM CST" (lib/beaconTz).
+                  ...(localZoneName() ? { tz: localZoneName() } : {}),
             scheduled: true,
             startAt: Timestamp.fromDate(sd),
             expiresAt: Timestamp.fromDate(ed),
@@ -1932,10 +1970,6 @@ export default function HomeScreen() {
   };
   const handleSheetLight = () => {
     if (!sheetInputsOk()) return;
-    if (onboarding.loaded && !onboarding.hasAnyFriend) {
-      lightFromSheet(); // nobody to tell, nothing to confirm
-      return;
-    }
     // The day the sheet is about to save (a vote's first option day), for the relight check.
     const day = startOfDay(new Date());
     day.setDate(day.getDate() + dayOffset);
@@ -2111,7 +2145,7 @@ export default function HomeScreen() {
             // password signups) shares this top area. When it's showing, nudge the resume banner down
             // so the two don't overlap. Only wrap when both are actually visible, so an empty wrapper
             // never adds a stray flex gap otherwise.
-            return resumeVisible && needsVerification(user)
+            return resumeVisible && verifyBannerShown
               ? <View style={styles.resumeBannerVerifyOffset}>{banner}</View>
               : banner;
           })()}
@@ -2127,7 +2161,8 @@ export default function HomeScreen() {
               onPress={() => { tap(); router.push('/activity'); }}
               hitSlop={10}
               // Below the setup bar while it shows (the bar owns the top edge), else the corner.
-              style={[styles.bellBtn, (!__DEV__ || DEV_SETUP != null) && onboarding.loaded && !onboarding.allDone && !pendingAutoStart && { top: 62 }]}
+              // The bar itself sits 56 lower while the verify-email banner shows above it.
+              style={[styles.bellBtn, (!__DEV__ || DEV_SETUP != null) && onboarding.loaded && !onboarding.allDone && !pendingAutoStart && { top: verifyBannerShown ? 118 : 62 }]}
               accessibilityRole="button"
               accessibilityLabel={unreadActivity > 0 ? `Notifications, ${unreadActivity} new` : 'Notifications'}
             >
@@ -2151,7 +2186,7 @@ export default function HomeScreen() {
               <View ref={logsRef} collapsable={false} style={{ position: 'relative' }} onLayout={measureBeaconAnchor}>
                 {/* onLongPress is ALWAYS set so a long hold never falls through to a toggle; it only
                     does something when the hidden stoke is armed (see openStoke). */}
-                <TouchableOpacity onPress={toggleBeacon} onLongPress={openStoke} delayLongPress={600} disabled={toggleBusy} activeOpacity={0.7} style={styles.beaconContainer}>
+                <TouchableOpacity onPress={toggleBeacon} onLongPress={openStoke} delayLongPress={600} disabled={toggleBusy} activeOpacity={0.7} style={styles.beaconContainer} accessibilityRole="button" accessibilityLabel={isActive ? 'Put out your beacon' : 'Light your beacon'}>
                   <BeaconStructure skin={skin} size={180} lit={fireLit} focused={isFocused} />
                 </TouchableOpacity>
 
@@ -2335,7 +2370,7 @@ export default function HomeScreen() {
               pointerEvents="none"
             />
             <KeyboardAvoidingView
-              behavior={Platform.OS === 'ios' ? 'position' : undefined}
+              behavior={Platform.OS === 'ios' ? 'position' : 'padding'}
               keyboardVerticalOffset={0}
               style={{ width: '100%' }}
             >
@@ -2348,7 +2383,7 @@ export default function HomeScreen() {
               >
                 <View style={styles.modalHeader}>
                   <Text style={[styles.modalTitle, { color: colors.text }]}>Beacon options</Text>
-                  <Pressable onPress={closeOptionsSaving} hitSlop={8} style={styles.closeBtn}>
+                  <Pressable onPress={closeOptionsSaving} hitSlop={8} style={styles.closeBtn} accessibilityRole="button" accessibilityLabel="Close">
                     <Ionicons name="close" size={24} color={colors.text} />
                   </Pressable>
                 </View>
@@ -2634,15 +2669,18 @@ export default function HomeScreen() {
             the chat composer is focused, the detailCard shrinks from the bottom
             (header stays pinned at top, list shrinks, composer sits above
             the keyboard). Without this the input was being covered. */}
+        {/* && isFocused: a Modal draws in its own window, so with Home mounted under the other
+            tabs it would stay on top of them (a notification tap switching tabs). */}
         <Modal
-          visible={!!selectedBeacon}
+          visible={!!selectedBeacon && isFocused}
           animationType="fade"
           transparent
           onRequestClose={() => { setSelectedBeacon(null); setSelectedBeaconMessageId(undefined); }}
         >
           <KeyboardAvoidingView
             style={[styles.modalBackdropCenter, { backgroundColor: colors.backdrop, paddingTop: insets.top + 8 }]}
-            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            // Android too: the app is edge-to-edge, so the window no longer resizes for the keyboard.
+            behavior="padding"
           >
             <Pressable style={StyleSheet.absoluteFill} onPress={() => { tap(); setSelectedBeacon(null); setSelectedBeaconMessageId(undefined); }} />
             {/* Bottom gap lives on the CARD, not the KAV: KeyboardAvoidingView (behavior padding)
@@ -2660,7 +2698,7 @@ export default function HomeScreen() {
               pointerEvents="box-none"
             >
               <View style={styles.modalHeader}>
-                <Pressable onPress={() => { tap(); setSelectedBeacon(null); setSelectedBeaconMessageId(undefined); }} hitSlop={8} style={styles.closeBtn}>
+                <Pressable onPress={() => { tap(); setSelectedBeacon(null); setSelectedBeaconMessageId(undefined); }} hitSlop={8} style={styles.closeBtn} accessibilityRole="button" accessibilityLabel="Close">
                   <Ionicons name="close" size={24} color={colors.text} />
                 </Pressable>
               </View>
@@ -2742,7 +2780,7 @@ export default function HomeScreen() {
         onClose={() => setStokeOpen(false)}
       />
       <Modal
-        visible={showBeaconNotifOnboarding}
+        visible={showBeaconNotifOnboarding && isFocused}
         transparent
         animationType="fade"
         onRequestClose={() => setShowBeaconNotifOnboarding(false)}
@@ -2797,7 +2835,7 @@ export default function HomeScreen() {
 
             <Pressable
               onPress={() => setShowBeaconNotifOnboarding(false)}
-              style={{ marginTop: 12, alignSelf: 'center' }}
+              style={{ marginTop: 4, alignSelf: 'center', minHeight: 44, paddingHorizontal: 20, justifyContent: 'center' }}
               disabled={beaconNotifBusy}
             >
               <Text style={{ color: colors.subtle, fontSize: 14 }}>Not now</Text>

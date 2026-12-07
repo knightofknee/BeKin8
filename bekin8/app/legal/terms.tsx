@@ -12,7 +12,7 @@ export default function Terms() {
     <>
       <SafeAreaView style={[s.safe, { backgroundColor: colors.bg }]} edges={["top", "left", "right"]}>
         <View style={[s.header, { backgroundColor: colors.card, borderBottomColor: colors.border }]}>
-          <Pressable onPress={() => router.back()} hitSlop={8}>
+          <Pressable onPress={() => (router.canGoBack() ? router.back() : router.replace("/"))} hitSlop={8}>
             <Text style={[s.back, { color: colors.primary }]}>{`← Back`}</Text>
           </Pressable>
           <Text style={[s.title, { color: colors.text }]}>Terms of Service</Text>

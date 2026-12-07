@@ -5,6 +5,7 @@
 //
 //   Posts/{id}.topScore        ranking number for "Top posts" (see searchText.ts for the formula)
 //   Posts/{id}.searchTokens    lowercase distinct words of title + content, for text search
+//   Posts/{id}.likeCount       how many people liked it (swipe right in Search); feeds topScore
 //   Profiles/{uid}.followerCount     how many Follows docs point at this person
 //   Profiles/{uid}.displayNameLower  lowercase display name, for the people prefix search
 //
@@ -21,7 +22,7 @@ import { getApps, getApp, initializeApp } from 'firebase-admin/app';
 import { getFirestore, FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { onDocumentWritten } from 'firebase-functions/v2/firestore';
 import { logger } from 'firebase-functions';
-import { engagementPoints, postSearchTokens, topScore } from './searchText.js';
+import { engagementPoints, likePoints, postSearchTokens, topScore } from './searchText.js';
 
 const app = getApps().length ? getApp() : initializeApp();
 const db = getFirestore(app);
@@ -101,11 +102,12 @@ export const onPostWrittenSearchFields = onDocumentWritten('Posts/{postId}', asy
       typeof a?.topScore !== 'number'
       || !b
       || b.commentCount !== a.commentCount
+      || b.likeCount !== a.likeCount
       || createdMsOf(b, after.createTime) !== createdMs;
     if (scoreInputsMoved) {
       const author = String(a?.author || '');
       const per = (a?.commentCount ?? 0) > 0 ? await commentsPerCommenter(after.ref, author) : [];
-      const score = topScore(createdMs, engagementPoints(per));
+      const score = topScore(createdMs, engagementPoints(per) + likePoints(a?.likeCount));
       if (a?.topScore !== score) patch.topScore = score;
     }
 
@@ -113,6 +115,38 @@ export const onPostWrittenSearchFields = onDocumentWritten('Posts/{postId}', asy
   } catch (err) {
     if (isNotFound(err)) return; // deleted while this ran
     logger.error('onPostWrittenSearchFields failed', { postId: event.params.postId, err });
+  }
+});
+
+/**
+ * A like or an unlike. The person writes only their OWN list (users/{uid}/likedPosts/{postId},
+ * which is also what their "Liked" view reads). This mirrors it under the post, where clients
+ * cannot write, and recounts: a count taken from the mirror cannot drift the way +1/-1 does when a
+ * trigger runs twice or out of order. A like only counts on a post the person can see, and never
+ * on their own.
+ */
+export const onPostLikeWritten = onDocumentWritten('users/{uid}/likedPosts/{postId}', async (event) => {
+  const { uid, postId } = event.params;
+  const postRef = db.collection('Posts').doc(postId);
+  try {
+    const [post, mine] = await Promise.all([
+      postRef.get(),
+      db.collection('users').doc(uid).collection('likedPosts').doc(postId).get(),
+    ]);
+    if (!post.exists) return;
+    const p = post.data() as any;
+    const maySee = p?.public === true || (Array.isArray(p?.audienceUids) && p.audienceUids.includes(uid));
+    const mirror = postRef.collection('likes').doc(uid);
+    if (mine.exists && maySee && String(p?.author || '') !== uid) {
+      await mirror.set({ uid, createdAt: FieldValue.serverTimestamp() }, { merge: true });
+    } else {
+      await mirror.delete();
+    }
+    const count = (await postRef.collection('likes').count().get()).data().count;
+    if (p?.likeCount !== count) await postRef.update({ likeCount: count });
+  } catch (err) {
+    if (isNotFound(err)) return;
+    logger.error('onPostLikeWritten failed', { uid, postId, err });
   }
 });
 

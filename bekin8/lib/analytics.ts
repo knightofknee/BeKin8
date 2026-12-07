@@ -45,6 +45,7 @@ export type FunnelEvent =
   | "beacon_share_open"
   | "beacon_share_text"
   | "beacon_share_link"
+  | "beacon_share_copy"
   | "text_friend_added"
   | "rsvp"
   | "beacon_opened_from_link"

@@ -1,3 +1,4 @@
+import { goTab } from "../lib/nav";
 import React, { useEffect, useMemo, useState } from "react";
 import { View, Text, Pressable, StyleSheet, Platform, Keyboard } from "react-native";
 import { usePathname, useRouter } from "expo-router";
@@ -72,7 +73,9 @@ export default function BottomBar() {
       () => setPendingRequests(0)
     );
     return unsub;
-  }, [pathname]);
+    // Not [pathname]: every tab draws its own bar and all of them stay mounted, so resubscribing
+    // on each navigation rebuilt up to five listeners every time.
+  }, [auth.currentUser?.uid]);
 
   const onNav = (href: `/${string}`, isActive: boolean) => {
     tap();
@@ -83,7 +86,7 @@ export default function BottomBar() {
     // (A tab can be lit while a child screen of it is showing, e.g. Feed on the new-post screen:
     // then the tap goes back to the tab's own screen.)
     if (isActive && pathname === href) return;
-    router.navigate(href as any);
+    goTab(href as any);
   };
 
   return (

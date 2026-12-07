@@ -9,11 +9,13 @@ import {
   ScrollView,
   Switch,
   Linking,
-  TextInput,
+  KeyboardAvoidingView,
+  Platform,
 } from "react-native";
 import { WEB_WHITE_KNOB } from "@/components/ui/webSwitch";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
+import { goTab } from "../lib/nav";
 import { auth, db } from "../firebase.config";
 import {
   doc,
@@ -90,10 +92,10 @@ export default function AdvancedSettingsScreen() {
   const handleTogglePublic = (val: boolean) => {
     selection();
     if (!val) { void setPublic(false); return; }
-    // Going public opens up everything already posted, in one tap: say so first.
+    // Since per-post visibility (2026-12-03) only posts marked Public go public: say so first.
     Alert.alert(
       "Make your profile public?",
-      "Everything you have posted, past posts and complaints on your profile included, becomes visible to anyone with a public profile. Your beacons stay friends only.",
+      "Anyone with a public profile can follow you and see the posts you mark Public. Your other posts and your beacons stay as they are.",
       [
         { text: "Cancel", style: "cancel" },
         { text: "Go public", onPress: () => void setPublic(true) },
@@ -111,62 +113,9 @@ export default function AdvancedSettingsScreen() {
       await setDoc(doc(db, "Profiles", uid), { friendsOfFriendsPosts: val, updatedAt: serverTimestamp() }, { merge: true });
     } catch {
       setFofEnabled(!val);
+      Alert.alert("That didn't save", "Check your connection and try again.");
     } finally {
       setFofBusy(false);
-    }
-  };
-
-  // Unblock a user
-  const [unblockInput, setUnblockInput] = useState("");
-  const [unblockBusy, setUnblockBusy] = useState(false);
-  const [unblockMsg, setUnblockMsg] = useState<{ text: string; type: "error" | "success" | null }>({ text: "", type: null });
-
-  const handleUnblock = async () => {
-    selection();
-    const me = auth.currentUser?.uid;
-    if (!me || unblockBusy) return;
-
-    const input = unblockInput.trim();
-    if (!input) {
-      setUnblockMsg({ text: "Enter a username.", type: "error" });
-      return;
-    }
-
-    setUnblockBusy(true);
-    setUnblockMsg({ text: "", type: null });
-    try {
-      // Resolve username -> uid SERVER-SIDE (same as friends.tsx). Profiles are audience-scoped
-      // now, and a blocked user is precisely someone whose profile this client cannot read, so the
-      // old direct Profiles query would always fail here. The callable returns only uid + username.
-      const resolved = await httpsCallable<{ username: string }, { found: boolean; uid?: string; username?: string }>(
-        getFunctions(),
-        "resolveUsername"
-      )({ username: input });
-
-      if (!resolved.data?.found || !resolved.data.uid) {
-        setUnblockMsg({ text: "User not found.", type: "error" });
-        return;
-      }
-
-      const targetUid = resolved.data.uid;
-      const targetUsername = resolved.data.username || input;
-
-      // deleteDoc on a missing doc succeeds (no-op), so confirm the block exists first, else we'd
-      // falsely report "Unblocked" for someone who was never blocked.
-      const blockRef = doc(db, "users", me, "blocks", targetUid);
-      const blockSnap = await getDoc(blockRef);
-      if (!blockSnap.exists()) {
-        setUnblockMsg({ text: `${targetUsername} isn't blocked.`, type: "error" });
-        return;
-      }
-      await deleteDoc(blockRef);
-
-      setUnblockInput("");
-      setUnblockMsg({ text: `Unblocked ${targetUsername}`, type: "success" });
-    } catch {
-      setUnblockMsg({ text: "No blocked user with that username", type: "error" });
-    } finally {
-      setUnblockBusy(false);
     }
   };
 
@@ -205,13 +154,16 @@ export default function AdvancedSettingsScreen() {
     <>
       <SafeAreaView style={[s.safe, { backgroundColor: colors.bg }]} edges={["top", "left", "right"]}>
         <View style={[s.header, { backgroundColor: colors.card, borderBottomColor: colors.border }]}>
-          <Pressable onPress={() => router.back()} hitSlop={8}>
+          <Pressable onPress={() => (router.canGoBack() ? router.back() : goTab("/settings"))} hitSlop={8}>
             <Text style={[s.back, { color: colors.primary }]}>{`← Back`}</Text>
           </Pressable>
           <Text style={[s.title, { color: colors.text }]}>Advanced</Text>
-          <View style={{ width: 48 }} />
+          <View style={{ width: 72 }} />
         </View>
 
+        {/* Android is edge-to-edge, so the keyboard doesn't resize the window: shrink the scroller
+            instead, which keeps a focused field in view. */}
+        <KeyboardAvoidingView style={s.body} behavior={Platform.OS === "android" ? "padding" : undefined}>
         <ScrollView style={s.body} contentContainerStyle={s.bodyContent} keyboardShouldPersistTaps="handled">
           <Text style={[s.h2, { color: colors.text }]}>Friends of friends</Text>
           <View style={[s.row, s.rowBetween, { borderBottomColor: colors.border }]}>
@@ -234,7 +186,7 @@ export default function AdvancedSettingsScreen() {
             <View style={{ flex: 1, paddingRight: 12 }}>
               <Text style={[s.link, { color: colors.primary }]}>Public profile</Text>
               <Text style={[s.rowSub, { color: colors.subtle }]}>
-                Anyone with a public profile can see your posts and follow you, and you can follow them. Adds a Search tab with posts from public profiles. Your beacons stay friends only.
+                Anyone with a public profile can see the posts you mark Public and follow you, and you can follow them. Adds a Search tab with posts from public profiles. Your beacons stay friends only.
               </Text>
             </View>
             <Switch
@@ -248,7 +200,6 @@ export default function AdvancedSettingsScreen() {
             />
           </View>
 
-          <View style={[s.divider, { backgroundColor: colors.border }]} />
 
           {complaintName ? (
             <>
@@ -267,7 +218,6 @@ export default function AdvancedSettingsScreen() {
                 </Pressable>
               </View>
 
-              <View style={[s.divider, { backgroundColor: colors.border }]} />
             </>
           ) : null}
 
@@ -293,50 +243,19 @@ export default function AdvancedSettingsScreen() {
             })}
           </View>
 
-          <View style={[s.divider, { backgroundColor: colors.border }]} />
-
-          <Text style={[s.h2, { color: colors.text }]}>Additional</Text>
-          <View style={[s.row, { borderBottomColor: colors.border }]}>
-            <Text style={[s.link, { color: colors.primary }]}>Unblock a user</Text>
-            <Text style={[s.rowSub, { color: colors.subtle, marginTop: 4 }]}>
-              Enter the username of someone you blocked to unblock them.
-            </Text>
-            <View style={s.unblockRow}>
-              <TextInput
-                value={unblockInput}
-                onChangeText={setUnblockInput}
-                placeholder="username"
-                placeholderTextColor={colors.subtle}
-                autoCapitalize="none"
-                autoCorrect={false}
-                editable={!unblockBusy}
-                style={[s.input, { color: colors.text, backgroundColor: colors.inputBg, borderColor: colors.border }]}
-                onSubmitEditing={handleUnblock}
-                returnKeyType="done"
-              />
-              <Pressable
-                onPress={handleUnblock}
-                disabled={unblockBusy}
-                style={[s.unblockBtn, { backgroundColor: colors.primary }, unblockBusy && { opacity: 0.6 }]}
-              >
-                {unblockBusy ? <ActivityIndicator color="#fff" size="small" /> : <Text style={s.buttonText}>Unblock</Text>}
-              </Pressable>
-            </View>
-            {unblockMsg.type ? (
-              <Text style={[s.unblockMsg, { color: unblockMsg.type === "error" ? colors.danger : colors.primary }]}>
-                {unblockMsg.text}
-              </Text>
-            ) : null}
-          </View>
-
-          <View style={[s.divider, { backgroundColor: colors.border }]} />
 
           <Text style={[s.h2, { color: colors.text }]}>Contact</Text>
           <Pressable style={[s.row, { borderBottomColor: colors.border }]} onPress={() => Linking.openURL(FEEDBACK_URL).catch(() => {})}>
             <Text style={[s.link, { color: colors.primary }]}>Send feedback</Text>
           </Pressable>
 
-          <View style={[s.divider, { backgroundColor: colors.border }]} />
+
+          <Text style={[s.h2, { color: colors.text }]}>Blocked</Text>
+          <Pressable style={[s.row, s.rowBetween, { borderBottomColor: colors.border }]} onPress={() => router.push("/blocked")} accessibilityRole="button">
+            <Text style={[s.link, { color: colors.primary }]}>Blocked users</Text>
+            <Ionicons name="chevron-forward" size={18} color={colors.subtle} />
+          </Pressable>
+
 
           <Text style={[s.h2, { color: colors.text }]}>Legal</Text>
           <Pressable style={[s.row, { borderBottomColor: colors.border }]} onPress={() => router.push("/legal/privacy")}>
@@ -349,13 +268,13 @@ export default function AdvancedSettingsScreen() {
             <Text style={[s.link, { color: colors.primary }]}>Community Guidelines</Text>
           </Pressable>
 
-          <View style={[s.divider, { backgroundColor: colors.border }]} />
 
           <Text style={[s.h2, { color: colors.text }]}>Danger zone</Text>
           <Pressable style={[s.button, { backgroundColor: colors.danger }]} onPress={confirmDelete} disabled={deleteBusy}>
             {deleteBusy ? <ActivityIndicator color="#fff" /> : <Text style={s.buttonText}>Delete Account</Text>}
           </Pressable>
         </ScrollView>
+        </KeyboardAvoidingView>
       </SafeAreaView>
       <BottomBar />
     </>
@@ -368,40 +287,22 @@ const s = StyleSheet.create({
     height: 52, paddingHorizontal: 12, borderBottomWidth: 1,
     flexDirection: "row", alignItems: "center", justifyContent: "space-between",
   },
-  back: { fontWeight: "800", fontSize: 16, width: 48 },
+  back: { fontWeight: "800", fontSize: 16, width: 72 },
   title: { fontWeight: "800", fontSize: 18, textAlign: "center" },
   body: { flex: 1 },
-  // paddingTop 20 gives the FIRST section heading the same breathing room below the header's
-  // border that later sections get below their dividers (divider marginVertical is 20).
-  bodyContent: { padding: SCREEN_PAD, paddingTop: 20, paddingBottom: 120 },
-  h2: { fontSize: 18, fontWeight: "800", marginBottom: 6 },
+  // Sections are set apart by space above each heading, not by divider lines: a divider under a
+  // row that already has its own bottom line drew two lines (the same look as the Settings tab).
+  bodyContent: { padding: SCREEN_PAD, paddingTop: 0, paddingBottom: 120 },
+  h2: { fontSize: 18, fontWeight: "800", marginTop: 28, marginBottom: 6 },
   row: { paddingVertical: 14, borderBottomWidth: 1 },
   rowBetween: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
   rowSub: { fontSize: 14 },
   link: { fontSize: 16, fontWeight: "700" },
-  divider: { height: 1, marginVertical: 20 },
   themeRow: { flexDirection: "row", borderRadius: 12, borderWidth: 1, padding: 4, gap: 4, marginTop: 10 },
   themeSeg: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, paddingVertical: 10, borderRadius: 9 },
   themeSegTxt: { fontSize: 15, fontWeight: "700" },
   button: { padding: 14, borderRadius: 12, alignItems: "center" },
   buttonText: { color: "#fff", fontSize: 16, fontWeight: "800" },
-  unblockRow: { flexDirection: "row", alignItems: "center", gap: 10, marginTop: 10 },
-  input: {
-    flex: 1,
-    height: 44,
-    borderWidth: 1,
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    fontSize: 16,
-  },
-  unblockBtn: {
-    height: 44,
-    paddingHorizontal: 18,
-    borderRadius: 10,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  unblockMsg: { marginTop: 8, fontSize: 14, fontWeight: "600" },
 });
 
 const THEME_OPTIONS: { key: ThemePref; label: string; icon: React.ComponentProps<typeof Ionicons>["name"] }[] = [

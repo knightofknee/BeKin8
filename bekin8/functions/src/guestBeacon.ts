@@ -141,7 +141,11 @@ const isLive = (b: any, nowMs: number): boolean => {
   return b?.active === true && (!exp || exp > nowMs);
 };
 
-async function resolveLink(codeRaw: unknown, tokenRaw: unknown): Promise<Resolved | null> {
+/** A name for a beacon that is safe to hand to a web page (the doc id holds the owner's uid). The
+ *  page keys "I said I'm in" on it, so a link that now shows a different beacon starts clean. */
+const beaconKey = (beaconId: string): string => createHash('sha256').update(`bekin-beacon|${beaconId}`).digest('hex').slice(0, 12);
+
+export async function resolveLink(codeRaw: unknown, tokenRaw: unknown): Promise<Resolved | null> {
   const code = clean(codeRaw).toUpperCase();
   if (!CODE_RE.test(code)) return null;
   const inv = await db.collection('Invites').doc(code).get();
@@ -422,6 +426,7 @@ export const invitePreview = onRequest({ cors: CORS }, async (req, res) => {
         .map((o: any) => ({ id: o.id, dayMs: o.dayMs, timeHHmm: typeof o.timeHHmm === 'string' ? o.timeHHmm : null, count: counts.get(o.id) ?? 0 }));
     }
     beacon = {
+      key: beaconKey(link.beacon.id),
       when: pollOpen ? '' : whenLabel(b),
       pollOpen,
       poll,

@@ -10,7 +10,9 @@ import {
   Text,
   TextInput,
   View,
+  KeyboardAvoidingView,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { db } from "@/firebase.config";
 import {
   addDoc,
@@ -28,6 +30,7 @@ import { colors } from "@/components/ui/colors";
 import { useAuth } from "../providers/AuthProvider";
 import { useTheme } from "../providers/ThemeProvider";
 import { tap, press, warning, selection } from "../utils/haptics";
+import { quoteOf, schedulePending } from "../lib/pendingUndo";
 
 export type FriendGroup = {
   id?: string;
@@ -44,6 +47,8 @@ type Props = {
   onClose: () => void;
   onSaved?: (g: FriendGroup) => void;
   onDeleted?: (groupId: string) => void;
+  /** The screen's useUndoOwner: a deleted group shows there as an Undo row until you leave it. */
+  undoOwner: string;
 };
 
 type Friend = { uid: string; username: string; displayName?: string; avatarColor?: string };
@@ -96,9 +101,11 @@ export default function FriendGroupEditor({
   onClose,
   onSaved,
   onDeleted,
+  undoOwner,
 }: Props) {
 
   const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
 
   // Editor state
   const [name, setName] = useState(group?.name || "");
@@ -278,12 +285,13 @@ const meUid = visible && initialized ? user?.uid ?? null : null;
     }
   };
 
-  // Delete with confirmation
+  // Delete: asks, then the group shows as an Undo row on the Friends screen and is only deleted
+  // when you leave it (lib/pendingUndo; Brian 2026-12-06: deletes confirm AND undo).
   const confirmDelete = () => {
     if (!group?.id) return;
     Alert.alert(
       "Delete group",
-      `Delete “${group.name}”? This can’t be undone.`,
+      `Delete “${group.name}”?`,
       [
         { text: "Cancel", style: "cancel" },
         {
@@ -295,17 +303,20 @@ const meUid = visible && initialized ? user?.uid ?? null : null;
     );
   };
 
-  const handleDelete = async () => {
+  const handleDelete = () => {
     warning();
     if (!group?.id) return;
-    try {
-      await deleteDoc(doc(db, "FriendGroups", group.id));
-      onDeleted?.(group.id);
-      onClose();
-    } catch (e) {
-      if (__DEV__) console.error("Delete group error", e);
-      Alert.alert("Error", "Failed to delete group.");
-    }
+    const id = group.id;
+    schedulePending(`group:${id}`, {
+      label: `Deleted ${quoteOf(group.name, "group")}`,
+      owner: undoOwner,
+      failTitle: "Failed to delete group",
+      commit: async () => {
+        await deleteDoc(doc(db, "FriendGroups", id));
+        onDeleted?.(id);
+      },
+    });
+    onClose();
   };
 
   // render friend row (checkbox-like)
@@ -339,13 +350,19 @@ const meUid = visible && initialized ? user?.uid ?? null : null;
   };
 
   return (
-    <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
-      <View style={[styles.backdrop, { backgroundColor: colors.backdrop }]}>
+    // The card rises above the keyboard (Create and Cancel were under it). Translucent bars on
+    // Android so the keyboard math and the insets below match iOS; the member list gives up
+    // height first when the room left is short.
+    <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose} statusBarTranslucent navigationBarTranslucent>
+      <KeyboardAvoidingView
+        behavior="padding"
+        style={[styles.backdrop, { backgroundColor: colors.backdrop, paddingTop: insets.top + 12, paddingBottom: insets.bottom + 12 }]}
+      >
         <View style={[styles.card, { backgroundColor: colors.card }]}>
           {/* Header */}
           <View style={styles.headerRow}>
             <Text style={[styles.title, { color: colors.text }]}>{group ? "Edit Group" : "New Group"}</Text>
-            <Pressable onPress={() => { tap(); onClose(); }} hitSlop={10}>
+            <Pressable onPress={() => { tap(); onClose(); }} hitSlop={10} accessibilityRole="button" accessibilityLabel="Close">
               <Text style={[styles.close, { color: colors.subtle }]}>✕</Text>
             </Pressable>
           </View>
@@ -410,7 +427,7 @@ const meUid = visible && initialized ? user?.uid ?? null : null;
             </Pressable>
           </View>
         </View>
-      </View>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }
@@ -426,6 +443,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.card,
     borderRadius: 14,
     padding: 16,
+    maxHeight: "100%",
   },
   headerRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
   title: { fontSize: 18, fontWeight: "800", color: colors.text },
@@ -451,6 +469,7 @@ const styles = StyleSheet.create({
   listWrap: {
     marginTop: 6,
     maxHeight: 320,
+    flexShrink: 1,
   },
 
   row: {

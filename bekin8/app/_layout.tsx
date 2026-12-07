@@ -1,4 +1,5 @@
 // app/_layout.tsx
+import { goTab } from "../lib/nav";
 import React, { useEffect, useRef, useState } from "react";
 import { Stack, usePathname, useRouter, useRootNavigationState } from "expo-router";
 import { ActivityIndicator, Alert, AppState, Platform, View } from "react-native";
@@ -10,7 +11,9 @@ import { StatusBar } from "expo-status-bar";
 import { AuthProvider, useAuth } from "../providers/AuthProvider";
 import { ThemeProvider, useTheme } from "../providers/ThemeProvider";
 import { NetworkProvider, useOnline } from "../providers/NetworkProvider";
-import { TourProvider } from "../providers/TourProvider";
+import { TourProvider, useTour } from "../providers/TourProvider";
+import { markOpenedByNotification, markTourInterrupted } from "../lib/launchFlags";
+import { initNotifications } from "../lib/push";
 import { OnboardingProvider } from "../providers/OnboardingProvider";
 import { SetupTourDriver } from "../components/tutorial/setupTour";
 import WebFrame from "../components/WebFrame";
@@ -79,6 +82,7 @@ function Gate() {
   const router = useRouter();
   const pathname = usePathname();
   const navState = useRootNavigationState(); // ✅ tells us when navigation is mounted
+  const tour = useTour();
   const online = useOnline();
 
   useEffect(() => {
@@ -90,7 +94,11 @@ function Gate() {
         // A post or profile link tapped while signed out: go there now instead of dropping it.
         const link = linkAfterSignIn;
         linkAfterSignIn = null;
-        router.replace("/home");
+        // Already inside the app with this screen stacked on top (a friend link tapped while
+        // signed in passes through "/"): go back down to the tabs. replace would build a second
+        // copy of all five tabs above the first (lib/nav).
+        if (router.canDismiss()) goTab("/home");
+        else router.replace("/home");
         if (link) setTimeout(() => router.push(link as any), 350);
       }
     } else {
@@ -119,7 +127,14 @@ function Gate() {
   // first time we see a signed-in profile without one. Editable later on Friends.
   useEffect(() => {
     if (user?.uid && profileLoaded && !profile?.username?.trim()) void ensureAutoUsername(user.uid);
-  }, [user?.uid, profileLoaded, profile?.username]);
+    // online: a first launch with no connection tries again when it returns, not next launch.
+  }, [user?.uid, profileLoaded, profile?.username, online]);
+
+  // The foreground notification handler and Android's channel. The sign-in screen sets these up
+  // too, but a launch straight into a post or profile link never shows that screen.
+  useEffect(() => {
+    void initNotifications();
+  }, []);
 
   // One "was here today" stamp per day on the owner-only users doc: enough to read retention
   // (came back on day 1 / day 7) per signup cohort without any analytics console. Capped by the
@@ -160,18 +175,34 @@ function Gate() {
   useEffect(() => {
     if (Platform.OS === "web") return; // no push notifications on the web build
     const stage = (data: Record<string, any> | undefined) => {
-      if (data?.type) setPendingNotif(data);
+      if (data?.type) {
+        markOpenedByNotification();
+        setPendingNotif(data);
+      }
+    };
+    // Each tap is acted on once. The "last response" can be handed back again on a later launch
+    // (and the launch tap can arrive through both paths below), which would reopen a beacon from
+    // days ago as "Beacon ended" for someone who just opened the app from its icon.
+    const HANDLED_KEY = "@bekin_last_notif_handled";
+    const remember = (id?: string) => {
+      if (id) AsyncStorage.setItem(HANDLED_KEY, id).catch(() => {});
     };
     // Tap while the app is running (foreground / background)
     const sub = Notifications.addNotificationResponseReceivedListener((response) => {
+      remember(response.notification.request.identifier);
       stage(response.notification.request.content.data);
     });
     // Cold start (app was killed, the tap launched it)
     if (!handledColdStart.current) {
       handledColdStart.current = true;
-      Notifications.getLastNotificationResponseAsync().then((response) => {
-        if (response) stage(response.notification.request.content.data);
-      });
+      Notifications.getLastNotificationResponseAsync().then(async (response) => {
+        if (!response) return;
+        const id = response.notification.request.identifier;
+        const seen = id ? await AsyncStorage.getItem(HANDLED_KEY).catch(() => null) : null;
+        if (id && seen === id) return;
+        remember(id);
+        stage(response.notification.request.content.data);
+      }).catch(() => {});
     }
     return () => sub.remove();
   }, []);
@@ -183,6 +214,11 @@ function Gate() {
     if (pathname === "/" || pathname === "/signup") return;
     const data = pendingNotif;
     setPendingNotif(null);
+    // The notification goes first: a tour on screen gets out of the way, and comes back next launch.
+    if (tour.isActive) {
+      markTourInterrupted();
+      tour.endTour(false);
+    }
     const t = String(data.type);
     const enc = (v: any) => encodeURIComponent(String(v));
     if ((t === "beacon" || t === "beacon_comment") && data.beaconId) {
@@ -190,29 +226,30 @@ function Gate() {
       const beaconId = enc(data.beaconId);
       if (t === "beacon_comment" && data.messageId) {
         const messageId = enc(data.messageId);
-        router.replace(`/home?beaconId=${beaconId}&messageId=${messageId}`);
+        goTab(`/home?beaconId=${beaconId}&messageId=${messageId}` as any);
       } else {
-        router.replace(`/home?beaconId=${beaconId}`);
+        goTab(`/home?beaconId=${beaconId}` as any);
       }
     } else if (t === "post_comment" && data.postId) {
       const postId = enc(data.postId);
       if (data.commentId) {
         const commentId = enc(data.commentId);
-        router.replace(`/feed?postId=${postId}&commentId=${commentId}`);
+        goTab(`/feed?postId=${postId}&commentId=${commentId}` as any);
       } else {
-        router.replace(`/feed?postId=${postId}`);
+        goTab(`/feed?postId=${postId}` as any);
       }
     } else if (t === "new_post" && data.postId) {
       const postId = enc(data.postId);
-      router.replace(`/feed?scrollToPostId=${postId}`);
+      goTab(`/feed?scrollToPostId=${postId}` as any);
     } else if (t === "friend_request") {
-      router.replace("/friends");
+      goTab("/friends");
     } else if (t === "friend_joined") {
       // A friend came in through my link (or accepted my request): land where the beacon is.
-      router.replace("/home");
+      goTab("/home");
     } else if (t === "follow") {
       // A new follower: the notifications list, where the entry has Follow back.
-      router.replace("/activity");
+      // navigate, not push: tapping one while Activity is open must not stack a second copy.
+      router.navigate("/activity");
     }
   }, [pendingNotif, initialized, navState?.key, user, pathname, router]);
 
@@ -347,9 +384,11 @@ function Gate() {
         const names: string[] = [];
         let created = 0;
         let toBeacon = false;
+        let failed: (typeof invites)[number] | undefined;
         for (const inv of invites) {
           try {
             const res = await redeemInviteCode(inv.code, { beaconToken: inv.beaconToken, via: "install", guestId: inv.guestId });
+            if (!res.ok && res.error !== "SELF" && res.error !== "NOT_FOUND" && res.error !== "BAD_CODE" && res.error !== "BLOCKED") failed ??= inv;
             if (res.ok && res.beaconId) {
               toBeacon = true;
               await arriveAtBeacon(res.beaconId);
@@ -362,7 +401,17 @@ function Gate() {
             }
           } catch {
             // one bad code must not sink the rest
+            failed ??= inv;
           }
+        }
+        // A redeem that failed (a cold function, a network blip on the very first launch) used to
+        // be dropped here for good: the claim is one-shot, so the friend who shared the link was
+        // lost. Keep it as a pending invite; the redeem pass below retries it.
+        if (failed) {
+          await stashPendingInvite(failed.code);
+          await stashPendingInviteExtras(failed.beaconToken ?? null, "install", failed.guestId ?? null);
+          redeemDoneRef.current = false;
+          setInviteTick((t) => t + 1);
         }
         await AsyncStorage.setItem(CLAIM_KEY, "1");
         // Headed into a beacon's chat: nothing goes in front of it (see arriveAtBeacon).
@@ -376,6 +425,16 @@ function Gate() {
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialized, navState?.key, user?.uid]);
+
+  // A failed redeem tries again by itself a few times this session. Before, it waited for the next
+  // launch (or the network dropping and returning), so one cold-start failure left a new person on
+  // an empty Home for their whole first visit.
+  const redeemRetriesRef = useRef(0);
+  const retryRedeemSoon = () => {
+    if (redeemRetriesRef.current >= 3) return;
+    redeemRetriesRef.current += 1;
+    setTimeout(() => setInviteTick((t) => t + 1), 4000 * redeemRetriesRef.current);
+  };
 
   // Once authenticated, redeem any pending invite into an accepted friendship (server-side).
   // The DONE guard latches only on a definitive outcome (success or unrecoverable), so a transient
@@ -413,13 +472,15 @@ function Gate() {
             "That's your own friend link",
             "Share it with a friend instead; when they tap it, the two of you get connected."
           );
-        } else if (res.error === "NOT_FOUND" || res.error === "BAD_CODE") {
+        } else if (res.error === "NOT_FOUND" || res.error === "BAD_CODE" || res.error === "BLOCKED") {
           await clearPendingInvite(); // unrecoverable, stop retrying
           redeemDoneRef.current = true;
+        } else {
+          retryRedeemSoon(); // transient: DONE stays unlatched and the code stays pending
         }
-        // transient errors: leave DONE unlatched + code pending so a later run retries
       } catch {
         // network/other error, leave DONE unlatched + code pending for retry
+        retryRedeemSoon();
       } finally {
         redeemInFlightRef.current = false;
       }
@@ -447,7 +508,13 @@ function Gate() {
     const t = setTimeout(() => {
       setPendingBeaconId(null);
       track("beacon_opened_from_link");
-      router.replace(`/home?beaconId=${encodeURIComponent(id)}`);
+      // The chat goes first here too: a slow redeem can land after the tour auto-started.
+      if (tour.isActive) {
+        markTourInterrupted();
+        tour.endTour(false);
+      }
+      // arrive=1: Home keeps trying for a few seconds while the server lets the newcomer in.
+      goTab(`/home?beaconId=${encodeURIComponent(id)}&arrive=1` as any);
     }, 300);
     return () => clearTimeout(t);
   }, [pendingBeaconId, celebrate, user, pathname, router]);

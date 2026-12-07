@@ -50,6 +50,11 @@ export function engagementPoints(commentsPerCommenter: Iterable<number>): number
   return points;
 }
 
+/** Engagement points from likes (Search's swipe): 2 each, a little under a first comment's 3. */
+export function likePoints(likeCount: unknown): number {
+  return typeof likeCount === 'number' && likeCount > 0 ? 2 * Math.floor(likeCount) : 0;
+}
+
 /**
  * The "top posts" score. Higher is better, and it is a plain number the Search tab orders on.
  *

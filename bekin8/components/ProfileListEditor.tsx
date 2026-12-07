@@ -106,6 +106,7 @@ export default function ProfileListEditor({
           ...payload,
           order: Date.now(),
           createdAt: serverTimestamp(),
+          visibility: "public",
         });
       }
       onSaved?.();

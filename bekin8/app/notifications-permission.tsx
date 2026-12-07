@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { View, Text, StyleSheet, Pressable, ActivityIndicator, Alert } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
+import { goTab } from "../lib/nav";
 import { useTheme } from "../providers/ThemeProvider";
 import { ensureNotifyPermission } from "../lib/notifyPermission";
 import { enableDefaultNotifyFlags } from "../lib/rsvp";
@@ -18,7 +19,8 @@ export default function NotificationsPermission() {
     try {
       setBusy(true);
       const granted = await ensureNotifyPermission(
-        "We use notifications to let you know when friends light beacons, RSVP, rally or chat on yours, and send requests."
+        "We use notifications to let you know when friends light beacons, RSVP, rally or chat on yours, and send requests.",
+        { skipPrePrompt: true }
       );
       if (granted) {
         // Opt into friend-beacon pushes so the promised "a friend lit a beacon" alert actually
@@ -35,7 +37,7 @@ export default function NotificationsPermission() {
 
   return (
     <SafeAreaView style={[s.wrap, { backgroundColor: colors.bg }]} edges={["top", "left", "right"]}>
-      <Pressable onPress={() => { tap(); if (router.canGoBack()) router.back(); }} hitSlop={8} style={s.back}>
+      <Pressable onPress={() => { tap(); if (router.canGoBack()) router.back(); else goTab("/home"); }} hitSlop={8} style={s.back}>
         <Text style={[s.backTxt, { color: colors.primary }]}>{`← Back`}</Text>
       </Pressable>
 
@@ -54,7 +56,7 @@ export default function NotificationsPermission() {
         </View>
 
         <Text style={[s.p, { color: colors.subtle }]}>
-          You’re always in control. Turn any of these on or off any time below, and turn beacon
+          You’re always in control. Turn any of these on or off any time in Settings, and turn beacon
           notifications off by friend on the Friends page.
         </Text>
 
@@ -62,10 +64,6 @@ export default function NotificationsPermission() {
             above stays off until its own switch is flipped, so the label promises only beacons. */}
         <Pressable style={[s.btn, { backgroundColor: colors.primary }]} onPress={request} disabled={busy}>
           {busy ? <ActivityIndicator color="#fff" /> : <Text style={s.btnText}>Turn on beacon notifications</Text>}
-        </Pressable>
-
-        <Pressable onPress={() => { tap(); router.push("/settings"); }} style={s.manageBtn}>
-          <Text style={[s.manage, { color: colors.primary }]}>Choose individual notifications</Text>
         </Pressable>
       </View>
     </SafeAreaView>
@@ -83,6 +81,4 @@ const s = StyleSheet.create({
   bullet: { fontSize: 16, lineHeight: 22 },
   btn: { padding: 15, borderRadius: 12, alignItems: "center", marginTop: 4 },
   btnText: { color: "#fff", fontSize: 16, fontWeight: "800" },
-  manageBtn: { marginTop: 16, alignItems: "center" },
-  manage: { fontSize: 15, fontWeight: "600" },
 });

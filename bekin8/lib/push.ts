@@ -46,7 +46,8 @@ export async function initNotifications() {
       importance: Notifications.AndroidImportance.MAX,
       vibrationPattern: [0, 250, 250, 250],
       lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
-      sound: "default",
+      // No `sound` key: leaving it out IS the system default sound. A string here names a custom
+      // file in res/raw, and "default" is not one (it logged an error on every Android launch).
     });
   }
 }

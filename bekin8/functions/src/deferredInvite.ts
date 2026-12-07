@@ -67,7 +67,15 @@ export const recordInviteVisit = onRequest(
     // carried, rather than risk handing one person's to another.
     const guestId = GUEST_RE.test(String(body.guestId ?? '')) ? String(body.guestId) : '';
     const prevGuest = prevLive && typeof prev.guestId === 'string' ? prev.guestId : '';
-    const ambiguous = (prevLive && prev.guestAmbiguous === true) || (!!guestId && !!prevGuest && guestId !== prevGuest);
+    // Everyone who opens the page now says who they are (`vid`, stored only as a one-way hash),
+    // not just the one who RSVP'd. Before, a second person who only LOOKED was invisible here,
+    // so on shared WiFi their install was handed the first person's RSVP and name.
+    const visitor = GUEST_RE.test(String(body.vid ?? '')) ? createHash('sha256').update(`bekin-visitor|${body.vid}`).digest('hex').slice(0, 24) : '';
+    const prevVisitor = prevLive && typeof prev.visitor === 'string' ? prev.visitor : '';
+    const ambiguous =
+      (prevLive && prev.guestAmbiguous === true) ||
+      (!!guestId && !!prevGuest && guestId !== prevGuest) ||
+      (!!visitor && !!prevVisitor && visitor !== prevVisitor);
     const keepGuest = ambiguous ? '' : guestId || prevGuest;
 
     await ref.set({
@@ -75,6 +83,7 @@ export const recordInviteVisit = onRequest(
       ...(/^[a-z0-9]{16}$/.test(b) ? { beaconToken: b } : prevLive && prev.beaconToken ? { beaconToken: prev.beaconToken } : {}),
       ...(keepGuest ? { guestId: keepGuest } : {}),
       ...(ambiguous ? { guestAmbiguous: true } : {}),
+      ...(visitor || prevVisitor ? { visitor: visitor || prevVisitor } : {}),
       ipHash: hash,
       createdAt: FieldValue.serverTimestamp(),
       expiresAt: Timestamp.fromMillis(Date.now() + VISIT_TTL_MS),

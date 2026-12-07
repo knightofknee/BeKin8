@@ -16,7 +16,7 @@
 import React, { useEffect, useRef } from 'react';
 import { StyleSheet, View, useWindowDimensions } from 'react-native';
 import Svg, { Defs, LinearGradient, RadialGradient, Stop, Rect, Circle, Path, Ellipse, G, Image as SvgImage, Text as SvgText } from 'react-native-svg';
-import { Canvas, Rect as SkRect, Shader } from '@shopify/react-native-skia';
+import { Canvas, Fill, Rect as SkRect, Shader } from '@shopify/react-native-skia';
 import Animated, {
   useSharedValue,
   useAnimatedProps,
@@ -32,6 +32,7 @@ import Animated, {
 import { loopNoise, makeSeed, type NoiseSeed } from '../../lib/beaconNoise';
 import { useGatedClock } from '../../lib/useGatedClock';
 import { fireEffect, lookUniforms, rgb, type FlameLook } from '../BeaconFireSkia';
+import { makeShaderEffect } from '../../lib/makeShaderEffect';
 import type { BeaconSkin } from '../../lib/beaconSkins';
 import {
   BEACONS_BG,
@@ -44,6 +45,82 @@ import {
 } from './beaconsArt';
 
 const AnimatedG = Animated.createAnimatedComponent(G);
+
+// WEATHER (Brian, 2026-12-04). While your beacon burns, snow comes through on a schedule, on the
+// same clock and timings as the wind events in BeaconFireSkia's shader (keep the two in step):
+//   a SNOW SQUALL 2 minutes in and every 3 minutes after, about 12 seconds (was 25: too long);
+//   a BLIZZARD with the big storm at each 10 minutes, about 18 seconds, much heavier.
+// One full-screen shader over the range and the far fires: four depths of wind-driven flakes
+// (streaked along the wind, big and fast up close, fine and slow far off) and sheets of blown
+// snow haze. It draws nothing between storms. It is part of the backdrop, so it stays behind
+// the tiles and your own pyre.
+const SNOW_SKSL = `
+uniform float u_t;      // seconds since this storm began
+uniform float u_snow;   // 0 none .. 0.6 a squall .. 1 a blizzard
+uniform float u_dir;    // which way the wind carries it (-1 left, 1 right)
+float hash(vec2 p){ p = fract(p * vec2(123.34, 345.45)); p += dot(p, p + 34.345); return fract(p.x * p.y); }
+float vnoise(vec2 p){
+  vec2 i = floor(p); vec2 f = fract(p); vec2 u = f * f * (3.0 - 2.0 * f);
+  float a = hash(i); float b = hash(i + vec2(1.0, 0.0)); float c = hash(i + vec2(0.0, 1.0)); float d = hash(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+half4 main(vec2 fc){
+  if (u_snow <= 0.002) return half4(0.0);
+  float a = 0.0;
+  for (int i = 0; i < 4; i++){
+    float k = float(i) / 3.0;                       // 0 nearest .. 1 farthest
+    float cell = mix(36.0, 13.0, k);
+    float sp = mix(520.0, 190.0, k) * (0.7 + 0.5 * u_snow);
+    vec2 v = vec2(u_dir * sp, sp * 0.42);
+    vec2 dirv = normalize(v);
+    vec2 p = (fc - v * u_t) / cell + vec2(float(i) * 17.3, float(i) * 9.1);
+    p.y += sin(u_t * 1.3 + p.x * 0.35 + float(i)) * 0.35;      // it billows, it does not rule straight lines
+    vec2 id = floor(p);
+    vec2 q = fract(p) - 0.5 - (vec2(hash(id + 3.1), hash(id + 7.7)) - 0.5) * 0.6;
+    float al = dot(q, dirv);
+    float pe = dot(q, vec2(-dirv.y, dirv.x));
+    float r = mix(0.075, 0.06, k);
+    float d = length(vec2(al / (1.5 + 2.2 * u_snow), pe));     // streaked along the wind, more in a blizzard
+    float there = step(1.0 - u_snow * 0.8, hash(id + float(i) * 5.0));
+    a += (1.0 - smoothstep(r * 0.35, r, d)) * there * mix(0.95, 0.5, k);
+  }
+  // blown snow: soft sheets crossing the whole view
+  float sheet = vnoise(vec2(fc.x / 230.0 - u_dir * u_t * 1.7, fc.y / 150.0 - u_t * 0.5));
+  sheet = sheet * 0.6 + 0.4 * vnoise(vec2(fc.x / 90.0 - u_dir * u_t * 2.6, fc.y / 70.0 - u_t * 0.9));
+  float haze = u_snow * u_snow * (0.1 + 0.42 * smoothstep(0.35, 0.8, sheet));
+  a = clamp(a * min(u_snow * 2.2, 1.0) + haze, 0.0, 0.92);
+  return half4(vec3(0.9, 0.94, 1.0) * a, a);
+}
+`;
+const snowEffect = makeShaderEffect(SNOW_SKSL, 'BeaconsSnow');
+
+function ss(a: number, b: number, x: number): number {
+  'worklet';
+  const t = Math.min(Math.max((x - a) / (b - a), 0), 1);
+  return t * t * (3 - 2 * t);
+}
+
+function Snow({ clock }: { clock: SharedValue<number> }) {
+  const uniforms = useDerivedValue(() => {
+    const t = clock.value;
+    let snow = 0;
+    let local = 0;
+    if (t >= 600 && t % 600 < 18) {
+      local = t % 600;
+      snow = ss(0, 1.6, local) * (1 - ss(11, 18, local));
+    } else if (t >= 120 && (t - 120) % 180 < 12) {
+      local = (t - 120) % 180;
+      snow = 0.6 * ss(0, 3, local) * (1 - ss(7, 12, local));
+    }
+    return { u_t: local, u_snow: snow, u_dir: 1 };
+  }, []);
+  if (!snowEffect) return null;
+  return (
+    <Fill>
+      <Shader source={snowEffect} uniforms={uniforms} />
+    </Fill>
+  );
+}
 
 const MAX_LABEL = 14;
 // Pacing on your lit edge: the relay runs IN ORDER, nearest site first. The first catches
@@ -471,6 +548,7 @@ export default function BeaconsScene({ skin, active, focused = true, anchorX, an
               look={SITE_LOOKS[p.i % SITE_LOOKS.length]}
             />
           ))}
+          {active && !reduce ? <Snow clock={clock} /> : null}
         </Canvas>
       ) : null}
 

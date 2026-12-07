@@ -255,10 +255,13 @@ export default function DemoChatRoom({ visible, onClose }: { visible: boolean; o
   }, [visible]);
 
   return (
-    <Modal visible={visible} animationType="fade" transparent onRequestClose={onClose}>
+    // Translucent bars + "padding" on Android too: the app is edge-to-edge, so the keyboard no
+    // longer resizes the window and the composer would sit under it. The insets below then mean the
+    // same thing on both platforms.
+    <Modal visible={visible} animationType="fade" transparent onRequestClose={onClose} statusBarTranslucent navigationBarTranslucent>
       <KeyboardAvoidingView
         style={[styles.backdrop, { backgroundColor: tc.backdrop, paddingTop: insets.top + 8 }]}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        behavior="padding"
       >
         <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
         <View style={[styles.card, { backgroundColor: tc.card, borderColor: tc.border, marginBottom: insets.bottom + 8 }]}>

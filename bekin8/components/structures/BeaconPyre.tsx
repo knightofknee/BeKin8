@@ -50,23 +50,37 @@ const PW = PH * BEACONS_MAIN_ASPECT;
 const PX = 50 - PW / 2;
 
 // The burn, piece by piece (BEACONS_MAIN_BURN order: top left, top right, courses 2, 3, 4).
-// ms after lighting that each piece starts to catch, how long it takes, and how long its coals
-// take to die when the beacon is put out.
-// Fast: the flame is at full height by ~0.4s, and a big fire over rows of cold logs looked wrong
-// (Brian, 2026-12-03). The whole pile has caught by about a second, still top first.
-// Each piece snaps on quickly and FINISHES before the next starts, so it reads as row, row, row.
-// (Long overlapping fades read as the top row and then everything at once.)
-// The pace slows going down: quick across the top and into the second row, then a longer beat
-// before the third row and a longer one again before the bottom (Brian, 2026-12-03).
-const BURN_AT = [30, 190, 340, 880, 3480];
-const BURN_IN = [170, 180, 180, 180, 200];
+// THE WHOLE PILE CATCHES WITH THE FLAME (Brian, 2026-12-04). Rows that waited their turn left the
+// first moment as a full fire over one red row and cold logs under it: "like the fire is sitting
+// on a bar in space". So nothing starts late. Every row is already showing a glow within the first
+// fifth of a second (CATCH_FIRST, less the lower it is), and then fades up the rest of the way,
+// slower going down (CATCH_REST). Top first is carried by how bright and how fast, never by a
+// row sitting dark. Do not bring back per-row start delays.
+const CATCH_KICK_MS = 200;
+// The second row comes up as hot and as fast as the top (Brian, 2026-12-04: with the top row
+// alone at full heat it still drew "a defined line" under the flame), and the third is not far behind.
+const CATCH_FIRST = [0.75, 0.72, 0.8, 0.6, 0.38];
+const CATCH_REST = [300, 380, 320, 1100, 2400];
+// The kindling-gap glow follows the same rows (bed, then the three gaps going down).
+const GLOW_FIRST = [0.7, 0.8, 0.6, 0.38];
+const GLOW_REST = [380, 320, 1100, 2400];
+const catchUp = (first: number, rest: number) => {
+  'worklet';
+  return withSequence(
+    withTiming(first, { duration: CATCH_KICK_MS, easing: Easing.out(Easing.quad) }),
+    withTiming(1, { duration: rest, easing: Easing.inOut(Easing.sin) })
+  );
+};
+// How long each row's coals take to die when the beacon is put out.
 const BURN_OUT = [1800, 1800, 2800, 3800, 4800];
 // How much of the computed glow rides on top of the painting, as flicker only.
 const GLOW_OVER = 0.3;
 // Put out, the LAST EMBERS (the bottom row) do not go dark with the rest: they sink to a dim glow
-// and sit there, dying over about seven seconds (Brian, 2026-12-03; five minutes, then ten seconds, were tried first).
+// and sit there, dying over about three seconds (Brian, 2026-12-04: cut 4s off the seven it had; five minutes, then ten seconds, were tried before that).
 const EMBER_LEVEL = 0.42;
-const EMBER_MS = 7 * 1000;
+// How solid the top front log is over the flame while lit (1 = the flame is fully behind it).
+const FRONT_SOLID = 0.5;
+const EMBER_MS = 3 * 1000;
 
 /** The staged burn values, shared by the pyre and by its front-log overlay so they stay in step. */
 function useBurn(lit: boolean, still: boolean) {
@@ -86,7 +100,7 @@ function useBurn(lit: boolean, still: boolean) {
         if (still || !justLit) { b.value = 1; return; }
         // No reset to 0 first: relit over embers that are still glowing, a row comes up from
         // where it is instead of blinking dark.
-        b.value = withDelay(BURN_AT[i], withTiming(1, { duration: BURN_IN[i], easing: Easing.out(Easing.quad) }));
+        b.value = catchUp(Math.max(b.value, CATCH_FIRST[i]), CATCH_REST[i]);
       } else if (still) {
         b.value = 0;
       } else if (i === bs.length - 1) {
@@ -130,12 +144,11 @@ export default function BeaconPyre({ size = 180, lit = false, focused = true }: 
     const justLit = lit && !wasLit.current;
     wasLit.current = lit;
     if (lit) {
-      // Catches at the top with the flame, then burns down a course at a time.
-      const at = [190, 340, 880, 3480];
+      // Catches with the flame, all the way down at once, brightest and quickest at the top.
       glows.forEach((g, i) => {
         if (still || !justLit) { g.value = 1; return; }
         g.value = 0;
-        g.value = withDelay(at[i], withTiming(1, { duration: 200, easing: Easing.out(Easing.quad) }));
+        g.value = catchUp(GLOW_FIRST[i], GLOW_REST[i]);
       });
       flick.value = still
         ? 1
@@ -208,8 +221,32 @@ export function BeaconPyreFront({ size = 180, lit = false, focused = true }: { s
       : (still ? 0 : withTiming(0, { duration: 420 }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lit, reduce, focused]);
-  useEffect(() => () => { cancelAnimation(warm); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // Lit, the log is only partly there, so the fire shows over it and licks across it (Brian,
+  // 2026-12-04: a solid log made "the flame sitting on top of the dark line of the logs"). It
+  // wavers, so the flame seems to move over the wood. Unlit it is fully solid, and identical to
+  // the pixels under it, so nothing changes.
+  const solid = useSharedValue(lit ? FRONT_SOLID : 1);
+  useEffect(() => {
+    const still = reduce || !focused;
+    cancelAnimation(solid);
+    if (!lit) { solid.value = still ? 1 : withTiming(1, { duration: 700 }); return; }
+    if (still) { solid.value = FRONT_SOLID; return; }
+    solid.value = withSequence(
+      withTiming(FRONT_SOLID, { duration: 260, easing: Easing.out(Easing.quad) }),
+      withRepeat(
+        withSequence(
+          withTiming(FRONT_SOLID - 0.14, { duration: 340 }), withTiming(FRONT_SOLID + 0.1, { duration: 280 }),
+          withTiming(FRONT_SOLID - 0.06, { duration: 420 }), withTiming(FRONT_SOLID + 0.14, { duration: 310 }),
+          withTiming(FRONT_SOLID, { duration: 250 })
+        ),
+        -1
+      )
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lit, reduce, focused]);
+  useEffect(() => () => { cancelAnimation(warm); cancelAnimation(solid); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const warmProps = useAnimatedProps(() => ({ opacity: warm.value }));
+  const solidProps = useAnimatedProps(() => ({ opacity: solid.value }));
   // The same burn pieces as the pyre under it, on the same clock, so the log matches what it covers.
   const burn = useBurn(lit, reduce || !focused);
   const q0 = useAnimatedProps(() => ({ opacity: burn[0].value }));
@@ -217,6 +254,7 @@ export function BeaconPyreFront({ size = 180, lit = false, focused = true }: { s
   const burnProps = [q0, q1];
   return (
     <Svg width={size} height={size} viewBox="0 0 100 100" pointerEvents="none">
+      <AnimatedG animatedProps={solidProps}>
       <SvgImage x={PX} y={TOP} width={PW} height={PH} href={BEACONS_MAIN_FRONT} preserveAspectRatio="none" />
       <AnimatedG animatedProps={warmProps}>
         <SvgImage x={PX} y={TOP} width={PW} height={PH} href={BEACONS_MAIN_FRONT_LIT} preserveAspectRatio="none" />
@@ -226,6 +264,7 @@ export function BeaconPyreFront({ size = 180, lit = false, focused = true }: { s
           <SvgImage x={PX} y={TOP} width={PW} height={PH} href={src} preserveAspectRatio="none" />
         </AnimatedG>
       ))}
+      </AnimatedG>
     </Svg>
   );
 }

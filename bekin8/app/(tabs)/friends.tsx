@@ -1,4 +1,4 @@
-// app/friends.tsx
+// app/(tabs)/friends.tsx
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -13,11 +13,12 @@ import {
   Linking,
   Pressable,
   Switch,
+  KeyboardAvoidingView,
 } from "react-native";
 import { WEB_WHITE_KNOB } from "@/components/ui/webSwitch";
 import { useRouter } from "expo-router";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
-import { auth, db } from "../firebase.config";
+import { auth, db } from "../../firebase.config";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import {
   arrayUnion,
@@ -41,23 +42,25 @@ import FriendsProfileAndInvite from "@/components/FriendsProfileAndInvite";
 import FriendRequestsSection from "@/components/FriendRequestsSection";
 import FriendsList from "@/components/FriendsList";
 import FriendGroupEditor, { type FriendGroup } from "@/components/FriendGroupEditor";
+import UndoRow from "@/components/UndoRow";
+import { schedulePending, undoPending, usePendingUndo, useUndoOwner } from "@/lib/pendingUndo";
 import FriendCelebration from "@/components/FriendCelebration";
 import BottomBar from "@/components/BottomBar";
-import { useAuth } from "../providers/AuthProvider";
-import UnconfirmedEmailCard from "../components/UnconfirmedEmailCard";
-import GroupTextSheet, { canTextGroup } from "../components/GroupTextSheet";
-import { useTheme } from "../providers/ThemeProvider";
-import { useOnline } from "../providers/NetworkProvider";
-import { tap } from "../utils/haptics";
-import { prefetchMyInviteCode, redeemInviteCode } from "../lib/inviteLink";
-import { track } from "../lib/analytics";
+import { useAuth } from "../../providers/AuthProvider";
+import UnconfirmedEmailCard from "../../components/UnconfirmedEmailCard";
+import GroupTextSheet, { canTextGroup } from "../../components/GroupTextSheet";
+import { useTheme } from "../../providers/ThemeProvider";
+import { useOnline } from "../../providers/NetworkProvider";
+import { tap } from "../../utils/haptics";
+import { prefetchMyInviteCode, redeemInviteCode } from "../../lib/inviteLink";
+import { track } from "../../lib/analytics";
 import TutorialResumeBanner from "@/components/tutorial/TutorialResumeBanner";
 import { useSetupTour } from "@/components/tutorial/setupTour";
-import { useTour } from "../providers/TourProvider";
-import { addBrianAsFriend } from "../lib/addBrian";
-import { shareMyFriendLink } from "../lib/shareInvite";
-import { useOnboarding } from "../providers/OnboardingProvider";
-import { emitNotifyPermissionChange } from "../lib/notifyPermission";
+import { useTour } from "../../providers/TourProvider";
+import { addBrianAsFriend } from "../../lib/addBrian";
+import { shareMyFriendLink } from "../../lib/shareInvite";
+import { useOnboarding } from "../../providers/OnboardingProvider";
+import { emitNotifyPermissionChange } from "../../lib/notifyPermission";
 
 import * as Notifications from "expo-notifications";
 
@@ -66,7 +69,7 @@ import {
   subscribeToFriendNotifications,
   unsubscribeFromFriendNotifications,
   syncPushTokenIfGranted,
-} from "../lib/push";
+} from "../../lib/push";
 
 const edgeId = (a: string, b: string) => [a, b].sort().join("_");
 const BOTTOM_BAR_SPACE = 90; // <-- extra scroll space so footer clears BottomBar
@@ -74,6 +77,8 @@ const BOTTOM_BAR_SPACE = 90; // <-- extra scroll space so footer clears BottomBa
 export default function FriendsScreen() {
   const { user, initialized, profile, profileLoaded } = useAuth();
   const { colors: tc } = useTheme();
+  const undoOwner = useUndoOwner();
+  const pendingUndo = usePendingUndo();
   const insets = useSafeAreaInsets();
   const online = useOnline();
   const [notifyByUid, setNotifyByUid] = useState<Record<string, boolean>>({});
@@ -776,9 +781,11 @@ export default function FriendsScreen() {
         { merge: true }
       );
 
-      const otherProfile = await getDoc(doc(db, "Profiles", otherUid));
+      // Their profile may not be readable yet: the server adds a new friend to the profile's
+      // audience a moment after the edge is written. The request already carries their name.
+      const otherProfile = await getDoc(doc(db, "Profiles", otherUid)).catch(() => null);
       const otherUsername =
-        (otherProfile.exists() && (otherProfile.data() as any)?.username) ||
+        (otherProfile?.exists() && (otherProfile.data() as any)?.username) ||
         req.senderUsername ||
         otherUid;
 
@@ -849,7 +856,7 @@ export default function FriendsScreen() {
     }
   };
 
-  const removeFriend = async (friend: Friend) => {
+  const removeFriend = async (friend: Friend, quiet = false) => {
     const me = auth.currentUser;
     if (!me) return showMessage("Please log in first.", "error");
     if (!friend.uid) return showMessage("Can’t remove this entry (missing UID).", "error");
@@ -888,7 +895,7 @@ export default function FriendsScreen() {
         if (__DEV__) console.warn("removeFriend local denorm cleanup failed (best-effort)", denormErr);
       }
 
-      showMessage(`Removed ${friend.username}.`, "success");
+      if (!quiet) showMessage(`Removed ${friend.username}.`, "success");
     } catch (e) {
       if (__DEV__) console.error("removeFriend error", e);
       showMessage("Failed to remove friend.", "error");
@@ -897,10 +904,23 @@ export default function FriendsScreen() {
     }
   };
 
+  // Removing a friend asks first, then leaves an Undo row (Brian, 2026-12-06). The friendship only
+  // really ends when that row goes away (leaving this tab or the app; lib/pendingUndo), since
+  // becoming friends again would otherwise need a new request.
   const confirmRemove = (friend: Friend) => {
-    Alert.alert("Remove friend", `Are you sure you want to remove ${friend.username}?`, [
+    if (!friend.uid) return showMessage("Can’t remove this entry (missing UID).", "error");
+    const name = friend.displayName || friend.username;
+    Alert.alert(`Remove ${name}?`, undefined, [
       { text: "Cancel", style: "cancel" },
-      { text: "Remove", style: "destructive", onPress: () => removeFriend(friend) },
+      {
+        text: "Remove",
+        style: "destructive",
+        onPress: () => schedulePending(`friend:${friend.uid}`, {
+          label: `Removed ${name}`,
+          owner: undoOwner,
+          commit: () => removeFriend(friend, true),
+        }),
+      },
     ]);
   };
 
@@ -1161,13 +1181,24 @@ export default function FriendsScreen() {
     // collided with the clock. Clipping at the top inset keeps the clock clear at every offset.
     <SafeAreaView style={{ flex: 1, backgroundColor: tc.bg }} edges={["top", "left", "right"]}>
       <GroupTextSheet visible={groupTextOpen} onClose={() => setGroupTextOpen(false)} inviteCode={inviteCode ?? profile?.inviteCode} />
+      {/* Android is edge-to-edge: the keyboard no longer resizes the window, so nothing scrolled the
+          add-a-friend field into view. Shrinking the list does (Android keeps the focused field
+          visible when a scroller gets shorter). iOS is unchanged. */}
+      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "android" ? "padding" : undefined}>
       <FlatList
         ref={listRef}
         data={visibleFriends}
         keyExtractor={(item, index) =>
           item.uid ? `uid:${item.uid}` : `name:${item.username.toLowerCase()}:${index}`
         }
-        renderItem={({ item }) => (
+        extraData={pendingUndo}
+        renderItem={({ item }) => item.uid && pendingUndo.get(`friend:${item.uid}`) ? (
+          <UndoRow
+            label={pendingUndo.get(`friend:${item.uid}`)!.label}
+            onUndo={() => undoPending(`friend:${item.uid}`)}
+            style={[styles.undoCard, { borderColor: tc.border, backgroundColor: tc.card }]}
+          />
+        ) : (
           <FriendsList.Row
             item={item}
             busy={busy}
@@ -1223,7 +1254,7 @@ export default function FriendsScreen() {
             <View style={[styles.card, { backgroundColor: tc.card, shadowColor: tc.dark }]}>
               <View style={styles.groupsHeaderRow}>
                 <Text style={[styles.sectionTitle, { color: tc.text }]}>My Friend Groups</Text>
-                <Pressable onPress={() => { tap(); setEditingGroup(null); setGroupEditorOpen(true); }} hitSlop={10} style={[styles.plusBtn, { backgroundColor: tc.primary }]}>
+                <Pressable onPress={() => { tap(); setEditingGroup(null); setGroupEditorOpen(true); }} hitSlop={10} accessibilityRole="button" accessibilityLabel="New friend group" style={[styles.plusBtn, { backgroundColor: tc.primary }]}>
                   <Text style={styles.plusBtnText}>＋</Text>
                 </Pressable>
               </View>
@@ -1234,7 +1265,14 @@ export default function FriendsScreen() {
                 </Text>
               ) : (
                 <View style={{ rowGap: 8 }}>
-                  {groups.map((g) => (
+                  {groups.map((g) => pendingUndo.get(`group:${g.id}`) ? (
+                    <UndoRow
+                      key={g.id}
+                      label={pendingUndo.get(`group:${g.id}`)!.label}
+                      onUndo={() => undoPending(`group:${g.id}`)}
+                      style={[styles.groupRow, { borderColor: tc.border, backgroundColor: tc.card, paddingVertical: 4 }]}
+                    />
+                  ) : (
                     <Pressable
                       key={g.id}
                       onPress={() => { tap(); setEditingGroup(g); setGroupEditorOpen(true); }}
@@ -1344,6 +1382,7 @@ export default function FriendsScreen() {
         initialNumToRender={20}
         windowSize={10}
       />
+      </KeyboardAvoidingView>
 
       {/* Friend Group Editor Modal */}
       <FriendGroupEditor
@@ -1351,7 +1390,7 @@ export default function FriendsScreen() {
         group={editingGroup}
         onClose={() => setGroupEditorOpen(false)}
         onSaved={() => showMessage(editingGroup ? "Group updated!" : "Group created!", "success")}
-        onDeleted={() => showMessage("Group deleted.", "success")}
+        undoOwner={undoOwner}
       />
 
       {/* First-friend celebration (the add-Brian path): a user's FIRST friend is the moment the
@@ -1406,6 +1445,7 @@ const styles = StyleSheet.create({
   },
   plusBtnText: { color: "#fff", fontWeight: "900", fontSize: 20 },
 
+  undoCard: { borderWidth: 1, borderRadius: 12, paddingHorizontal: 12, paddingVertical: 4 },
   groupRow: {
     flexDirection: "row",
     alignItems: "center",

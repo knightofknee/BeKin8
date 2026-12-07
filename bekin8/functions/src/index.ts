@@ -24,6 +24,9 @@ const db = getFirestore(app);
 // ================== Types ==================
 type Beacon = {
   ownerUid: string;
+  /** The owner's clock offset (Date.getTimezoneOffset), written with each light: whose midnight the
+   *  per-friend daily limit resets at. */
+  tzOffsetMin?: number;
   ownerName?: string | null;
   message?: string;
   details?: string;
@@ -132,6 +135,15 @@ async function eitherBlocked(a: string, b: string): Promise<boolean> {
  * non-accepted state are dropped.
  */
 async function friendUidsOf(ownerUid: string): Promise<string[]> {
+  // The SAME list the audience is built from (audience.ts acceptedFriendUids), which also counts
+  // friendships that exist only as users/{owner}/friends docs with no FriendEdges row. Reading
+  // FriendEdges alone here meant those long-standing friends could see a beacon and were never
+  // told about one (Brian, 2026-12-06: "might as well give pushes"). Opt-in and blocks still apply.
+  return acceptedFriendUids(ownerUid);
+}
+
+/** FriendEdges only (the old friendUidsOf). Kept for reference by anything that wants edges alone. */
+export async function edgeFriendUidsOf(ownerUid: string): Promise<string[]> {
   const qs = await db
     .collection('FriendEdges')
     .where('uids', 'array-contains', ownerUid)
@@ -286,7 +298,7 @@ async function getAllExpoTokens(uid: string): Promise<string[]> {
 }
 
 /** Remove a token from users/{uid}/pushTokens/* and clear legacy single-token fields if they match. */
-async function removeTokenEverywhere(userUid: string, token: string) {
+async function removeTokenEverywhere(userUid: string, token: string, sentMs = 0) {
   const col = db.collection('users').doc(userUid).collection('pushTokens');
   const snaps = await col.get();
 
@@ -294,7 +306,10 @@ async function removeTokenEverywhere(userUid: string, token: string) {
 
   // Delete any subcollection docs that hold this token
   snaps.forEach((docSnap) => {
-    if ((docSnap.data() as any)?.token === token) batch.delete(docSnap.ref);
+    const t = docSnap.data() as any;
+    // Saved again AFTER the push that failed (a reinstall, then the app was opened): the phone
+    // has just vouched for this token. Deleting it left them with none until the next open.
+    if (t?.token === token && !(sentMs && (t?.updatedAt?.toMillis?.() ?? 0) > sentMs)) batch.delete(docSnap.ref);
   });
 
   // Clear legacy fields on users/{uid} if they equal this token
@@ -448,7 +463,8 @@ async function claimFirstFanOut(beaconId: string): Promise<boolean> {
 
 // WHO GETS TOLD, AND HOW OFTEN (Brian, 2026-11-30, his last call that night):
 //   "We make a tool. People should be able to use the tool like texts." So the limit is PER FRIEND:
-//   one person can send the same friend MAX_PER_FRIEND_PER_DAY beacon notifications in 24 hours
+//   one person can send the same friend MAX_PER_FRIEND_PER_DAY beacon notifications a CALENDAR DAY
+//   (the owner's own midnight, Brian 2026-12-06: "calendar days", like the post limit)
 //   (a first light, a relight, another day's beacon: all the same). One screw-up, a second
 //   screw-up, and a third try are all allowed; after that this friend hears nothing more today.
 //   Changing who the beacon is for starts fresh for anyone not yet told, and never lets one
@@ -465,8 +481,8 @@ const UNDO_MIN_RECIPIENTS = 5;
 const MAX_PER_FRIEND_PER_DAY = 3;
 const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-function sentInLastDay(d: any): Record<string, number[]> {
-  const cutoff = Date.now() - 24 * 3_600_000;
+function sentInLastDay(d: any, tzOffsetMin?: number): Record<string, number[]> {
+  const cutoff = startOfLocalDay(offsetMsFrom(tzOffsetMin), 0);
   const out: Record<string, number[]> = {};
   const sent = d?.sent && typeof d.sent === 'object' ? d.sent : {};
   for (const [uid, times] of Object.entries(sent)) {
@@ -476,17 +492,17 @@ function sentInLastDay(d: any): Record<string, number[]> {
   return out;
 }
 /** Of `uids`, the friends this owner may still notify today (read only, for the wait decision). */
-async function stillNotifiable(ownerUid: string, uids: string[]): Promise<string[]> {
-  const sent = sentInLastDay((await db.collection('OwnerFanOuts').doc(ownerUid).get()).data());
+async function stillNotifiable(ownerUid: string, uids: string[], tz?: number): Promise<string[]> {
+  const sent = sentInLastDay((await db.collection('OwnerFanOuts').doc(ownerUid).get()).data(), tz);
   return uids.filter((u) => (sent[u]?.length ?? 0) < MAX_PER_FRIEND_PER_DAY);
 }
 /** Counts one notification against each friend still under the limit, atomically (so lights fired
  *  at the same moment cannot both slip through). Returns who may be told, and the stamp used. */
-async function claimRecipients(ownerUid: string, uids: string[]): Promise<{ allowed: string[]; stamp: number }> {
+async function claimRecipients(ownerUid: string, uids: string[], tz?: number): Promise<{ allowed: string[]; stamp: number }> {
   const ref = db.collection('OwnerFanOuts').doc(ownerUid);
   const stamp = Date.now();
   const allowed = await db.runTransaction(async (tx) => {
-    const sent = sentInLastDay((await tx.get(ref)).data());
+    const sent = sentInLastDay((await tx.get(ref)).data(), tz);
     const ok = uids.filter((u) => (sent[u]?.length ?? 0) < MAX_PER_FRIEND_PER_DAY);
     for (const u of ok) sent[u] = [...(sent[u] ?? []), stamp];
     tx.set(ref, { sent, updatedAt: FieldValue.serverTimestamp() });
@@ -495,11 +511,11 @@ async function claimRecipients(ownerUid: string, uids: string[]): Promise<{ allo
   return { allowed, stamp };
 }
 /** Gives a claim back (the push reached nobody after all). */
-async function unclaimRecipients(ownerUid: string, uids: string[], stamp: number): Promise<void> {
+async function unclaimRecipients(ownerUid: string, uids: string[], stamp: number, tz?: number): Promise<void> {
   const ref = db.collection('OwnerFanOuts').doc(ownerUid);
   try {
     await db.runTransaction(async (tx) => {
-      const sent = sentInLastDay((await tx.get(ref)).data());
+      const sent = sentInLastDay((await tx.get(ref)).data(), tz);
       for (const u of uids) {
         const left = (sent[u] ?? []).filter((t) => t !== stamp);
         if (left.length) sent[u] = left;
@@ -513,15 +529,18 @@ async function unclaimRecipients(ownerUid: string, uids: string[], stamp: number
 }
 
 /** Waits out the forgiveness window. Returns the beacon as it is afterwards, or null if it was put out. */
-async function afterForgiveness(beaconId: string, windowMs: number): Promise<Beacon | null> {
+async function afterForgiveness(beaconId: string, windowMs: number, run: string): Promise<Beacon | null | 'superseded'> {
   let wait = windowMs;
   const giveUpAt = Date.now() + 500_000; // stay inside the trigger's 540s timeout
   for (let i = 0; i < 3; i++) {
     await sleepMs(Math.max(0, Math.min(wait, giveUpAt - Date.now())));
     const fresh = (await db.collection('Beacons').doc(beaconId).get()).data() as
-      | (Beacon & { litAt?: FirebaseFirestore.Timestamp })
+      | (Beacon & { litAt?: FirebaseFirestore.Timestamp; notifyRun?: string })
       | undefined;
     if (!fresh || fresh.active !== true) return null;
+    // Put out and relit during the wait: that light started its own run, which owns the
+    // announcement now. Both carrying on sent every friend "lit a beacon" twice.
+    if (fresh.notifyRun && fresh.notifyRun !== run) return 'superseded';
     // Relit inside the window (off, fix the audience, on again): the wait restarts from that light.
     const since = Date.now() - (fresh.litAt?.toMillis?.() ?? 0);
     if (since >= windowMs - 500 || i === 2 || Date.now() >= giveUpAt) return fresh;
@@ -530,11 +549,27 @@ async function afterForgiveness(beaconId: string, windowMs: number): Promise<Bea
   return null;
 }
 
+/** Who a light may reach. A Firestore hiccup used to read as "nobody", so the beacon was lit and
+ *  silently told no one, with nothing trying again: now it is tried three times first. */
+async function recipientsWithRetry(b: Beacon): Promise<string[]> {
+  for (let i = 0; ; i++) {
+    try {
+      return await eligibleRecipients(b.allowedUids, b.ownerUid, b.groupIds, b.friendUids);
+    } catch (err) {
+      if (i >= 2) {
+        logger.error('fanOut: recipients lookup failed three times, announcing to nobody', { ownerUid: b.ownerUid, err });
+        return [];
+      }
+      await sleepMs(700 * (i + 1));
+    }
+  }
+}
+
 async function fanOutForBeacon(beaconId: string, lit: Beacon) {
   if (!lit.ownerUid) return;
   const ref = db.collection('Beacons').doc(beaconId);
-  const audience = await eligibleRecipients(lit.allowedUids, lit.ownerUid, lit.groupIds, lit.friendUids).catch(() => [] as string[]);
-  const open = audience.length ? await stillNotifiable(lit.ownerUid, audience) : [];
+  const audience = await recipientsWithRetry(lit);
+  const open = audience.length ? await stillNotifiable(lit.ownerUid, audience, lit.tzOffsetMin) : [];
   if (audience.length > 0 && open.length === 0) {
     await ref.update({ litAt: FieldValue.serverTimestamp(), notifyAt: FieldValue.delete(), notifyHeld: true }).catch(() => {});
     logger.info('fanOut skipped: every friend is at the daily limit', { beaconId, ownerUid: lit.ownerUid, audience: audience.length });
@@ -546,14 +581,20 @@ async function fanOutForBeacon(beaconId: string, lit: Beacon) {
 /** The wait (if any), then the notification. True when it reached people (it counts toward the day). */
 async function announceAfterWait(beaconId: string, lit: Beacon, windowMs: number): Promise<boolean> {
   const ref = db.collection('Beacons').doc(beaconId);
+  const run = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   await ref
     .update({
       litAt: FieldValue.serverTimestamp(),
+      notifyRun: run,
       notifyHeld: FieldValue.delete(),
       notifyAt: windowMs > 0 ? Timestamp.fromMillis(Date.now() + windowMs) : FieldValue.delete(),
     })
     .catch(() => {});
-  const held = await afterForgiveness(beaconId, windowMs);
+  const held = await afterForgiveness(beaconId, windowMs, run);
+  if (held === 'superseded') {
+    logger.info('fanOut skipped: a newer light owns the announcement', { beaconId, ownerUid: lit.ownerUid });
+    return false;
+  }
   if (!held) {
     await ref.update({ notifyAt: FieldValue.delete() }).catch(() => {});
     logger.info('fanOut skipped: put out inside the forgiveness window', { beaconId, ownerUid: lit.ownerUid, windowMs });
@@ -585,8 +626,8 @@ async function announceAfterWait(beaconId: string, lit: Beacon, windowMs: number
   }
   // Who is still under the limit, as the beacon stands NOW (the audience may have been fixed
   // during the wait). Counted before sending; handed back if the push reaches nobody.
-  const audienceNow = await eligibleRecipients(b.allowedUids, ownerUid, b.groupIds, b.friendUids).catch(() => [] as string[]);
-  const claim = await claimRecipients(ownerUid, audienceNow);
+  const audienceNow = await recipientsWithRetry(b);
+  const claim = await claimRecipients(ownerUid, audienceNow, b.tzOffsetMin);
   if (audienceNow.length > 0 && claim.allowed.length === 0) {
     await ref.update({ notifyHeld: true }).catch(() => {});
     return false;
@@ -609,7 +650,7 @@ async function announceAfterWait(beaconId: string, lit: Beacon, windowMs: number
   }
   const reached = await pushBeaconToFriends(beaconId, b, name ? `${name} lit a beacon` : 'A friend lit a beacon', beaconBody(b), beaconId, only);
   // Reached nobody (no tokens): that did not use up anyone's count.
-  if (reached === 0 && claim.allowed.length) await unclaimRecipients(ownerUid, claim.allowed, claim.stamp);
+  if (reached === 0 && claim.allowed.length) await unclaimRecipients(ownerUid, claim.allowed, claim.stamp, b.tzOffsetMin);
   // Funnel stamps (see funnel.ts): the first beacon this person ever lit, and the first one that
   // actually reached somebody. Test-group beacons reach nobody, so only the first stamp lands.
   await markOnce(ownerUid, 'firstBeaconAt');
@@ -712,6 +753,8 @@ async function pushBeaconToFriends(
   // commit per ticket. It does NOT change who receives, only how the sends are packed.
   const messages: ExpoPushMessage[] = [];
   const messageSubscriber: string[] = []; // parallel to messages: subscriberUid per message
+  const expMs = b.expiresAt?.toMillis?.() ?? 0;
+  const expirationSec = expMs > Date.now() + 60_000 ? Math.floor(expMs / 1000) : 0;
 
   for (const recipientUid of recipients) {
     const tokens = await getAllExpoTokens(recipientUid);
@@ -723,6 +766,9 @@ async function pushBeaconToFriends(
         sound: 'default',
         priority: 'high',
         channelId: 'default',
+        // Not delivered after the beacon is over: a phone that was off used to get "lit a beacon"
+        // the next morning, and the tap opened "Beacon ended".
+        ...(expirationSec ? { expiration: expirationSec } : {}),
         data: { type: 'beacon', beaconId: openId, ownerUid },
       });
       messageSubscriber.push(recipientUid);
@@ -800,7 +846,7 @@ export const checkExpoReceipts = onSchedule('every 15 minutes', async () => {
   const ids: string[] = [];
   const metaById: Record<
     string,
-    { ref: FirebaseFirestore.DocumentReference; subscriberUid: string; token: string }
+    { ref: FirebaseFirestore.DocumentReference; subscriberUid: string; token: string; sentMs: number }
   > = {};
 
   pending.forEach((d) => {
@@ -810,6 +856,7 @@ export const checkExpoReceipts = onSchedule('every 15 minutes', async () => {
       ref: d.ref,
       subscriberUid: String(data.subscriberUid),
       token: String(data.token),
+      sentMs: data.createdAt?.toMillis?.() ?? 0,
     };
   });
 
@@ -838,7 +885,7 @@ export const checkExpoReceipts = onSchedule('every 15 minutes', async () => {
 
           const code = (rec.details as any)?.error;
           if (code === 'DeviceNotRegistered') {
-            await removeTokenEverywhere(meta.subscriberUid, meta.token);
+            await removeTokenEverywhere(meta.subscriberUid, meta.token, meta.sentMs);
           }
         }
       }
@@ -868,9 +915,18 @@ type ChatMessage = {
 };
 
 /** RSVP comment notify: users/{uid}.commentNotify */
+// Beacon chats are group texts (Brian, 2026-12-06): on unless switched off in Settings
+// (commentNotify === false). Never set counts as on; muting one chat is lib/beaconMute.
 async function wantsCommentNotify(uid: string): Promise<boolean> {
   const snap = await db.collection('users').doc(uid).get();
-  return snap.exists ? !!(snap.data() as any)?.commentNotify : false;
+  return (snap.exists ? (snap.data() as any)?.commentNotify : undefined) !== false;
+}
+async function mutedBeacon(uid: string, beaconId: string): Promise<boolean> {
+  try {
+    return (await db.collection('users').doc(uid).collection('mutedBeacons').doc(beaconId).get()).exists;
+  } catch {
+    return false;
+  }
 }
 
 /** Own-post comment notify: Profiles/{uid}.postCommentNotify */
@@ -1012,8 +1068,32 @@ export const onBeaconCommentNotify = onDocumentCreated(
       recipients.push(ownerUid);
     }
 
+    // A MESSAGE also goes to everyone else who is in the conversation without having RSVP'd:
+    // people who wrote in the chat, and people who voted on the time. Beacon chats are group
+    // texts (everyone in one hears every message unless they mute it), and someone who asked
+    // "what time?" without tapping RSVP never heard the answer. RSVP lines stay owner + RSVPers.
+    if (!isRsvp) {
+      const [said, voted] = await Promise.all([
+        db.collection('Beacons').doc(beaconId).collection('ChatMessages').where('type', '==', 'user').select('authorUid').get(),
+        db.collection('Beacons').doc(beaconId).collection('TimeVotes').select().get(),
+      ]);
+      said.forEach((d) => {
+        const u = (d.data() as any)?.authorUid;
+        if (typeof u === 'string' && u) rsvpSet.add(u);
+      });
+      voted.forEach((d) => rsvpSet.add(d.id));
+      rsvpSet.delete(senderUid);
+    }
+    // Only people who can still see this beacon. An RSVP line outlives an unfriend or a block by
+    // the owner, and its author kept getting every message's text pushed to them.
+    const audienceNow: string[] = Array.isArray((beacon as any).audienceUids) ? (beacon as any).audienceUids : [];
+    if (audienceNow.length) {
+      const inAudience = new Set(audienceNow);
+      for (const uid of Array.from(rsvpSet)) if (!inAudience.has(uid)) rsvpSet.delete(uid);
+    }
+
     // Other RSVPers: gated by their commentNotify pref.
-    const rsvpCandidates = Array.from(rsvpSet).filter((uid) => uid !== ownerUid);
+    const rsvpCandidates = Array.from(rsvpSet).filter((uid) => uid !== ownerUid && !uid.startsWith('guest_'));
     await Promise.all(
       rsvpCandidates.map(async (uid) => {
         if (await wantsCommentNotify(uid)) recipients.push(uid);
@@ -1022,9 +1102,12 @@ export const onBeaconCommentNotify = onDocumentCreated(
 
     if (recipients.length === 0) return;
 
-    // Drop any recipient who has blocked the sender or is blocked by them (either direction).
+    // Drop anyone who muted this chat, and anyone who has blocked the sender or is blocked by
+    // them (either direction).
     const blockChecked = await Promise.all(
-      recipients.map(async (uid) => ((await eitherBlocked(uid, senderUid)) ? null : uid))
+      recipients.map(async (uid) =>
+        (await mutedBeacon(uid, beaconId)) || (await eitherBlocked(uid, senderUid)) ? null : uid
+      )
     );
     const finalRecipients = blockChecked.filter((u): u is string => !!u);
     if (finalRecipients.length === 0) return;
@@ -1038,11 +1121,15 @@ export const onBeaconCommentNotify = onDocumentCreated(
       recipientCount: recipients.length,
     });
 
-    const title = isRsvp
-      ? msg.rally
-        ? `${senderName} is rallying for a beacon`
-        : `${senderName} RSVP'd to a beacon`
-      : `${senderName} commented on a beacon`;
+    // Whose beacon, said per reader: "your beacon" to its owner, "Sam's beacon" to everyone else.
+    const ownerName = (await ownerDisplayName(ownerUid, beacon).catch(() => '')) || '';
+    const whose = (uid: string) => (uid === ownerUid ? 'your beacon' : ownerName ? `${ownerName}'s beacon` : 'a beacon');
+    const titleFor = (uid: string) =>
+      isRsvp
+        ? msg.rally
+          ? `${senderName} is rallying for ${whose(uid)}`
+          : `${senderName} is in for ${whose(uid)}`
+        : `${senderName} on ${whose(uid)}`;
     const body = isRsvp
       ? `Tap to see who's coming.`
       : msg.kind === 'gif'
@@ -1053,6 +1140,7 @@ export const onBeaconCommentNotify = onDocumentCreated(
       const tokens = await getAllExpoTokens(recipientUid);
       if (tokens.length === 0) continue;
 
+      const title = titleFor(recipientUid);
       const messages: ExpoPushMessage[] = tokens.map((token) => ({
         to: token,
         title,
@@ -1505,10 +1593,10 @@ export const onPostCommentNotify = onDocumentCreated(
     const postData = postSnap.data() as any;
     const ownerUid: string | undefined = postData?.author || postData?.authorUid;
 
-    // Honor the post owner's global comments switch: if the owner's Profile explicitly
-    // has commentsEnabled === false, comments are off for their posts, so suppress the
-    // comment-notification fanout entirely. (Missing/true => allowed.)
-    if (ownerUid) {
+    // Comments off means no comment notifications. The post's own switch decides once the author
+    // has set it; a post they never touched follows the account-wide setting (missing => allowed).
+    if (postData?.commentsEnabled === false) return;
+    if (ownerUid && postData?.commentsEnabled !== true) {
       try {
         const ownerProf = await db.collection('Profiles').doc(ownerUid).get();
         if (ownerProf.exists && (ownerProf.data() as any)?.commentsEnabled === false) {
@@ -2194,6 +2282,7 @@ export const onFollowCreatedPush = onDocumentCreated('Follows/{followId}', async
 // Keep callable exports (ESM requires .js suffix)
 export { deleteAccountDataV2 } from './deleteAccountV2.js';
 export { checkPostAllowed } from './checkPostAllowed.js';
+import { offsetMsFrom, startOfLocalDay } from './checkPostAllowed.js';
 export { dailyBonusAccrual } from './dailyBonusAccrual.js';
 // portAccountData is intentionally NOT exported: the client porting UI was removed, so
 // leaving it deployed is a needless attack surface. Re-add this export only if that UI
@@ -2208,6 +2297,10 @@ export { fetchLinkPreview } from './fetchLinkPreview.js';
 // Username -> uid for add-friend / unblock, now that Profiles are audience-scoped and a client can
 // no longer query a stranger's profile. Returns uid + display name only.
 export { resolveUsername } from './resolveUsername.js';
+export { listBlockedUsers } from './blockedUsers.js';
+export { onPostDeleted } from './postCleanup.js';
+export { onProfileListWritten } from './listVisibility.js';
+export { onListSuggestionWritten } from './listSuggestions.js';
 // Read-audience denormalization (see audience.ts). Stamps `audienceUids` on Posts/Beacons and keeps
 // it current as friendships change, so reads can be scoped to the audience instead of to "any
 // signed-in user". Data-only for now; the rules that enforce it land after the backfill.
@@ -2220,9 +2313,10 @@ export {
   onProfileFofToggled,
   onProfilePublicToggled,
   onPostCommentCount,
+  onPostVisibilityChanged,
 } from './audience.js';
 // Search tab: top posts ranking, text tokens, follower counts (see search.ts).
-export { onPostWrittenSearchFields, onFollowWrittenCount, onProfileWrittenSearchFields } from './search.js';
+export { onPostWrittenSearchFields, onFollowWrittenCount, onProfileWrittenSearchFields, onPostLikeWritten } from './search.js';
 // Outside links: read-only JSON for the public post and profile web pages (see publicPages.ts).
 export { publicPost, publicProfile } from './publicPages.js';
 // The in-app activity list (the bell on Home): see activity.ts.

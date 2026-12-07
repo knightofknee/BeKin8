@@ -13,7 +13,7 @@ import { getFirestore, FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { getAuth } from 'firebase-admin/auth';
 import { onCall, HttpsError } from 'firebase-functions/v2/https';
 import { logger } from 'firebase-functions';
-import { sharedBeaconId, ownedShareRef, guestPublicId } from './guestBeacon.js';
+import { resolveLink, ownedShareRef, guestPublicId } from './guestBeacon.js';
 import { writeFriendNotice, type FriendNoticeKind } from './friendNotice.js';
 
 const app = getApps().length ? getApp() : initializeApp();
@@ -202,6 +202,37 @@ async function carryGuestRsvp(beaconId: string, meUid: string, guestId: string):
   }
 }
 
+/**
+ * The same for the availability they gave on the page: it becomes THEIR vote. Left behind, it
+ * stayed as a guest's and was counted next to the one they then gave in the app.
+ */
+async function carryGuestVote(beaconId: string, meUid: string, guestId: string): Promise<void> {
+  if (!GUEST_RE.test(guestId)) return;
+  try {
+    const votes = db.collection('Beacons').doc(beaconId).collection('TimeVotes');
+    const guestRef = votes.doc(`guest_${guestPublicId(guestId)}`);
+    const guestSnap = await guestRef.get();
+    if (!guestSnap.exists) return;
+    const g = guestSnap.data() as any;
+    const mineRef = votes.doc(meUid);
+    const batch = db.batch();
+    if (!(await mineRef.get()).exists && Array.isArray(g.optionIds) && g.optionIds.length) {
+      const prof = ((await db.collection('Profiles').doc(meUid).get()).data() as any) ?? {};
+      batch.set(mineRef, {
+        uid: meUid,
+        name: cleanName(prof.displayName) || cleanName(prof.username) || cleanName(g.name) || 'Someone',
+        optionIds: g.optionIds,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+    batch.delete(guestRef);
+    await batch.commit();
+    logger.info('redeemInvite: carried guest vote', { meUid, beaconId });
+  } catch (err) {
+    logger.warn('redeemInvite: guest vote carry failed', { meUid, beaconId, err });
+  }
+}
+
 /** An accepted friendship between two people, unless one has blocked the other. True if it is new. */
 async function befriend(a: string, b: string): Promise<boolean> {
   if (!a || !b || a === b) return false;
@@ -359,7 +390,13 @@ export const redeemInvite = onCall({ enforceAppCheck: true }, async (req) => {
   // the same field the "+" chip writes), and hand its id back so the app can open it.
   let beaconId: string | null = null;
   try {
-    beaconId = await sharedBeaconId(String(req.data?.beaconToken ?? ''), inviterUid);
+    // The SAME beacon the link's web page shows (resolveLink): the one it was made for, or, once
+    // that is out, the owner's beacon it follows on to. Reading only the original meant someone
+    // who said "I'm in" on the page for today's beacon arrived in the app with no beacon, and
+    // their RSVP stayed behind as a separate guest.
+    const token = String(req.data?.beaconToken ?? '');
+    const link = token ? await resolveLink(code, token) : null;
+    beaconId = link?.shared && link.beacon && link.inviterUid === inviterUid ? link.beacon.id : null;
     if (beaconId) {
       const bRef = db.collection('Beacons').doc(beaconId);
       const b = (await bRef.get()).data() as any;
@@ -370,6 +407,17 @@ export const redeemInvite = onCall({ enforceAppCheck: true }, async (req) => {
         const scoped =
           (Array.isArray(b.groupIds) && b.groupIds.length > 0) || (Array.isArray(b.friendUids) && b.friendUids.length > 0);
         if (scoped) await bRef.update({ friendUids: FieldValue.arrayUnion(meUid) });
+        // Into the beacon's audience NOW, and into the chat so far. Reads are audience-only
+        // (firestore.rules), and the trigger that restamps audiences after a new friendship takes
+        // seconds: the app opens this beacon the moment this call returns, and was told "no longer
+        // active". The trigger later rewrites the same membership.
+        await bRef.update({ audienceUids: FieldValue.arrayUnion(meUid) });
+        const msgs = await bRef.collection('ChatMessages').get();
+        for (let i = 0; i < msgs.docs.length; i += 400) {
+          const batch = db.batch();
+          msgs.docs.slice(i, i + 400).forEach((m) => batch.update(m.ref, { audienceUids: FieldValue.arrayUnion(meUid) }));
+          await batch.commit();
+        }
       }
     }
   } catch (err) {
@@ -382,7 +430,10 @@ export const redeemInvite = onCall({ enforceAppCheck: true }, async (req) => {
 
   // They said "I'm in" on the web page before installing: move that RSVP onto their account, so
   // the owner sees one person (not a guest and a newcomer) and it survives as theirs.
-  if (beaconId) await carryGuestRsvp(beaconId, meUid, String(req.data?.guestId ?? ''));
+  if (beaconId) {
+    await carryGuestRsvp(beaconId, meUid, String(req.data?.guestId ?? ''));
+    await carryGuestVote(beaconId, meUid, String(req.data?.guestId ?? ''));
+  }
 
   if (outcome.status === 'already') return { ok: true, already: true, inviterUid, beaconId };
 

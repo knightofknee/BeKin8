@@ -1,4 +1,4 @@
-// app/feed.tsx
+// app/(tabs)/feed.tsx
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   View,
@@ -18,7 +18,7 @@ import {
   ScrollView,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { auth, db } from '../firebase.config';
+import { auth, db } from '../../firebase.config';
 import {
   collection,
   doc,
@@ -38,20 +38,22 @@ import {
   type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import { getFunctions, httpsCallable } from 'firebase/functions';
-import { useLocalSearchParams, useRouter } from 'expo-router';
-import BottomBar from '../components/BottomBar';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import BottomBar from '../../components/BottomBar';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
-import { sharePostLink } from '../lib/outsideLinks';
-import { CLAMP_LINES, commentLabel, isLong, shortWhen } from '../lib/postFormat';
-import { SCREEN_PAD } from '../components/ui/layout';
+import { effectiveVisibility, setPostVisibility, visibilityLabel, visibilityOf, type PostVisibility } from '../../lib/postVisibility';
+import { CLAMP_LINES, commentLabel, isLong, shortWhen } from '../../lib/postFormat';
+import { SCREEN_PAD } from '../../components/ui/layout';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
-import PostComments from '../components/PostComments';
-import { useAuth } from '../providers/AuthProvider';
-import { useTheme } from '../providers/ThemeProvider';
-import { useOnline } from '../providers/NetworkProvider';
-import LinkPreview from '../components/LinkPreview';
-import LinkifiedText from '../components/LinkifiedText';
-import { tap, press, warning, selection } from '../utils/haptics';
+import PostComments from '../../components/PostComments';
+import { commentsOnFor, commentsRowLabel, postCommentsFlag, switchPostComments } from '../../lib/postCommentsSwitch';
+import { useAuth } from '../../providers/AuthProvider';
+import { useTheme } from '../../providers/ThemeProvider';
+import { useOnline } from '../../providers/NetworkProvider';
+import LinkPreview from '../../components/LinkPreview';
+import PostList from '../../components/PostList';
+import LinkifiedText from '../../components/LinkifiedText';
+import { tap, press, warning, selection } from '../../utils/haptics';
 
 const PAGE_SIZE = 10; // posts per page
 
@@ -68,11 +70,14 @@ interface Post {
   authorCommentsEnabled?: boolean;
   /** Posted as a complaint (app/create-post.tsx complaint mode); spice = its 1-4 peppers. */
   complaint?: boolean;
+  takeSuggestions?: boolean;
   spice?: number;
   /** A complaint its author kept out of friends' feeds (it still shows on their profile). */
   feedHidden?: boolean;
   /** Server-stamped: the author's profile is public, so this post has an outside link to share. */
   isPublic?: boolean;
+  /** The author's choice of who sees it (lib/postVisibility). */
+  visibility?: PostVisibility;
   /** Live comments (server-kept). Shown in Search, which can sort on it. */
   commentCount?: number;
   // cursor support, raw timestamp for pagination
@@ -180,9 +185,15 @@ const PUBLIC_SORTS: { key: PublicSort; label: string }[] = [
 ];
 
 import { useIsFocused } from '@react-navigation/native';
-import IntroCard, { FEED_PAGES } from '../components/tutorial/IntroCard';
-import { getSeen, setSeen } from '../lib/tutorialFlags';
-import { useTour } from '../providers/TourProvider';
+import { goTab } from '../../lib/nav';
+import PostMenu from '../../components/PostMenu';
+import EditPostModal from '../../components/EditPostModal';
+import { blockAuthor, deletePost, reportPost, sharePost } from '../../lib/postActions';
+import { undoPending, usePendingUndo, useUndoOwner } from '../../lib/pendingUndo';
+import UndoRow from '../../components/UndoRow';
+import IntroCard, { FEED_PAGES } from '../../components/tutorial/IntroCard';
+import { getSeen, setSeen } from '../../lib/tutorialFlags';
+import { useTour } from '../../providers/TourProvider';
 
 export default function Feed() {
   return <FeedScreen mode="friends" />;
@@ -195,12 +206,16 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
   const publicCursor = useRef<QueryDocumentSnapshot | null>(null);
   const { colors: tc } = useTheme();
   const online = useOnline();
+  const undoOwner = useUndoOwner();
+  const pendingUndo = usePendingUndo();
   const { profile } = useAuth();
   const router = useRouter();
   const params = useLocalSearchParams<{ postId?: string; commentId?: string; scrollToPostId?: string }>();
 
   const [posts, setPosts] = useState<Post[]>([]);
   const [loading, setLoading] = useState(true);
+  // The first page failed online: say so instead of the empty-feed "add some friends" pitch.
+  const [loadFailed, setLoadFailed] = useState(false);
   // Posts and complaints are explained HERE, the first time the Feed is opened, by a small card
   // over the real feed (they used to be two steps of the welcome tour). Once, ever; never over a
   // post someone was sent to, and never while the welcome tour is up.
@@ -226,6 +241,8 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
   // changes the saved "show my posts" preference.
   const [forceShowMine, setForceShowMine] = useState(false);
   const [selectedPost, setSelectedPost] = useState<Post | null>(null);
+  // A tap on the post opens on the post; a tap on its comment count opens on the comments.
+  const [openOn, setOpenOn] = useState<'post' | 'comments'>('post');
   const [targetCommentId, setTargetCommentId] = useState<string | undefined>(undefined);
   const listRef = useRef<FlatList<Post>>(null);
   const handledPostIdRef = useRef<string | null>(null);
@@ -233,18 +250,6 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
 
   const [menuFor, setMenuFor] = useState<Post | null>(null);
   const [editingPost, setEditingPost] = useState<Post | null>(null);
-  // Shows the edit modal's dismiss-keyboard icon (the old iOS InputAccessoryView Done bar
-  // renders blank on the new architecture).
-  const [kbVisible, setKbVisible] = useState(false);
-  useEffect(() => {
-    const show = Keyboard.addListener(Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow', () => setKbVisible(true));
-    const hide = Keyboard.addListener(Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide', () => setKbVisible(false));
-    return () => { show.remove(); hide.remove(); };
-  }, []);
-  const [editTitle, setEditTitle] = useState('');
-  const [editContent, setEditContent] = useState('');
-  const [editUrl, setEditUrl] = useState('');
-  const [editSaving, setEditSaving] = useState(false);
   const [blockedUids, setBlockedUids] = useState<Set<string>>(new Set());
   const [silencedPostIds, setSilencedPostIds] = useState<Set<string>>(new Set());
 
@@ -289,6 +294,8 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
   useEffect(() => {
     if (params.scrollToPostId) setForceShowMine(true);
   }, [params.scrollToPostId]);
+  // Feed stays mounted between tabs now, so "session" ends when I leave the tab.
+  useFocusEffect(useCallback(() => () => setForceShowMine(false), []));
 
   // ── block list ──────────────────────────────────────────────────────────────
   useEffect(() => {
@@ -415,12 +422,14 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
       title: data.title ?? '',
       createdAt: toDate(displayTs),
       url: data.url ?? data.link ?? data.href ?? undefined,
-      commentsEnabled: data.commentsEnabled !== false,
+      commentsEnabled: postCommentsFlag(data),
       authorCommentsEnabled: author.commentsEnabled,
       complaint: data.complaint === true,
+      takeSuggestions: data.takeSuggestions === true,
       spice: typeof data.spice === 'number' ? data.spice : undefined,
       feedHidden: data.feedHidden === true,
       isPublic: data.public === true,
+      visibility: visibilityOf(data),
       commentCount: typeof data.commentCount === 'number' ? data.commentCount : undefined,
       _timestamp: cursorTs,
     };
@@ -562,6 +571,7 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
   // ── initial load ────────────────────────────────────────────────────────────
   const initialLoad = useCallback(async () => {
     setLoading(true);
+    setLoadFailed(false);
     try {
       seenIdsRef.current = new Set();
       if (isPublic) {
@@ -605,6 +615,7 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
       }
     } catch (err) {
       if (__DEV__) console.error('Feed initial load error:', err);
+      setLoadFailed(true);
     } finally {
       setLoading(false);
     }
@@ -671,6 +682,42 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
   }, [initialLoad, loadingMore]);
 
   useEffect(() => { initialLoad(); }, [initialLoad]);
+
+  // Feed stays alive between tab switches now, so coming back shows what was there, instantly, at
+  // the same scroll position. To keep it from going stale, a return after a minute away quietly
+  // fetches the newest page and MERGES it in: no spinner, no reset, nothing moves under the reader.
+  const lastFreshAt = useRef(Date.now());
+  useEffect(() => {
+    if (!isFocused || isPublic || loading || refreshing || loadingMore) return;
+    if (Date.now() - lastFreshAt.current < 60 * 1000) return;
+    lastFreshAt.current = Date.now();
+    const me = auth.currentUser?.uid;
+    if (!me) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const { posts: rawPage } = await loadPage(me, Date.now() + 1000, new Set<string>());
+        await resolveAuthors(Array.from(new Set(rawPage.map((p) => p.authorUid).filter(Boolean))));
+        if (cancelled || !rawPage.length) return;
+        const page = applyAuthorLabels(rawPage);
+        setPosts((prev) => {
+          // The page covers everything newer than its oldest post: anything there that it did not
+          // return was deleted or narrowed meanwhile (Feed no longer remounts to drop it).
+          const pageIds = new Set(page.map((p) => p.id));
+          const oldest = Math.min(...page.map((p) => p._timestamp));
+          const byId = new Map<string, Post>(
+            prev.filter((p) => pageIds.has(p.id) || p._timestamp < oldest).map((p) => [p.id, p])
+          );
+          page.forEach((p) => byId.set(p.id, p));
+          return Array.from(byId.values()).sort((x, y) => y._timestamp - x._timestamp);
+        });
+      } catch {
+        // best effort; pull-to-refresh is still there
+      }
+    })();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isFocused]);
 
   // ── live refresh on friend changes, skip the first snapshot (it's just the initial delivery) ──
   useEffect(() => {
@@ -798,6 +845,7 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
     handledPostIdRef.current = pid;
     const cid = params.commentId || undefined;
     let cancelled = false;
+    let done = false;
     (async () => {
       try {
         const snap = await getDoc(doc(db, 'Posts', pid));
@@ -818,19 +866,26 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
           title: d?.title,
           createdAt: new Date(ts),
           url: d?.url ?? d?.link,
-          commentsEnabled: d?.commentsEnabled,
+          commentsEnabled: postCommentsFlag(d),
           authorCommentsEnabled: cached?.commentsEnabled,
           complaint: d?.complaint === true,
+          takeSuggestions: d?.takeSuggestions === true,
           spice: typeof d?.spice === 'number' ? d.spice : undefined,
           feedHidden: d?.feedHidden === true,
           isPublic: d?.public === true,
+          visibility: visibilityOf(d),
           _timestamp: ts,
         });
         setTargetCommentId(cid);
       } catch {}
+      done = true;
       if (!cancelled) router.setParams({ postId: undefined as any, commentId: undefined as any });
     })();
-    return () => { cancelled = true; };
+    // A re-run (posts changed) cancels this fetch: let the re-run try again instead of bailing.
+    return () => {
+      cancelled = true;
+      if (!done && handledPostIdRef.current === pid) handledPostIdRef.current = null;
+    };
   }, [params.postId, params.commentId, loading, posts, displayedPosts, router]);
 
   // ── deep link: new post notification (scroll only, no modal) ────────────────
@@ -877,12 +932,14 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
             title: d?.title,
             createdAt: new Date(ts),
             url: d?.url ?? d?.link,
-            commentsEnabled: d?.commentsEnabled,
+            commentsEnabled: postCommentsFlag(d),
             authorCommentsEnabled: cached?.commentsEnabled,
             complaint: d?.complaint === true,
+            takeSuggestions: d?.takeSuggestions === true,
             spice: typeof d?.spice === 'number' ? d.spice : undefined,
             feedHidden: d?.feedHidden === true,
           isPublic: d?.public === true,
+          visibility: visibilityOf(d),
             _timestamp: ts,
           };
           setForceShowMine(true);
@@ -906,58 +963,27 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
   }, [params.scrollToPostId, loading, displayedPosts, router]);
 
   // ── actions ─────────────────────────────────────────────────────────────────
-  const handleReport = useCallback((p: Post) => {
-    Alert.alert('Report post?', 'Are you sure you want to report this post?', [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Report', style: 'destructive',
-        onPress: async () => {
-          warning();
-          const me = auth.currentUser?.uid;
-          if (!me) return;
-          try {
-            await addDoc(collection(db, 'Reports'), {
-              targetType: 'post', targetId: p.id, targetOwnerUid: p.authorUid,
-              targetOwnerUsername: p.authorUsername || null,
-              reporterUid: me, createdAt: serverTimestamp(), status: 'open',
-              snippet: String(p.title || '').slice(0, 100),
-              contentSnippet: String(p.content || '').slice(0, 300),
-              url: p.url || null,
-            });
-            Alert.alert('Thanks', 'We received your report.');
-          } catch (e: any) { Alert.alert('Report failed', e?.message ?? 'Try again.'); }
-        },
-      },
-    ]);
-  }, []);
 
-  const handleBlock = useCallback((p: Post) => {
-    Alert.alert('Block user?', `You will no longer see posts from ${p.authorUsername}. Are you sure?`, [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Block', style: 'destructive',
-        onPress: async () => {
-          warning();
-          const me = auth.currentUser?.uid;
-          if (!me || p.authorUid === me) return;
-          try {
-            await setDoc(doc(db, 'users', me, 'blocks', p.authorUid), { blockedAt: serverTimestamp() });
-            Alert.alert('Blocked', 'You will no longer see this user\u2019s content.');
-          } catch (e: any) { Alert.alert('Block failed', e?.message ?? 'Try again.'); }
-        },
-      },
-    ]);
-  }, []);
 
   const handleToggleComments = useCallback(async (p: Post) => {
     const me = auth.currentUser?.uid;
     if (!me || p.authorUid !== me) return;
-    const next = !(p.commentsEnabled !== false);
+    const next = await switchPostComments(p.id, commentsOnFor(p.commentsEnabled, myGlobalCommentsEnabled));
+    if (next === null) return;
+    setPosts((prev) => prev.map((post) => post.id === p.id ? { ...post, commentsEnabled: next } : post));
+  }, [myGlobalCommentsEnabled]);
+
+  // My own post: public, friends only, or only me. The server restamps who can read it a moment
+  // later; the card is updated here so the label, menu and Share link agree straight away.
+  const isPublicAuthor = profile?.publicProfile === true;
+  const handleSetVisibility = useCallback(async (p: Post, next: PostVisibility) => {
+    const me = auth.currentUser?.uid;
+    if (!me || p.authorUid !== me) return;
     try {
-      await updateDoc(doc(db, 'Posts', p.id), { commentsEnabled: next });
-      setPosts((prev) => prev.map((post) => post.id === p.id ? { ...post, commentsEnabled: next } : post));
+      await setPostVisibility(p.id, next);
+      setPosts((prev) => prev.map((post) => post.id === p.id ? { ...post, visibility: next, isPublic: next === 'public' && isPublicAuthor } : post));
     } catch (e: any) { Alert.alert('Failed', e?.message ?? 'Try again.'); }
-  }, []);
+  }, [isPublicAuthor]);
 
   const handleToggleSilencePost = useCallback(async (p: Post) => {
     const me = auth.currentUser?.uid;
@@ -973,51 +999,8 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
     } catch (e: any) { Alert.alert('Failed', e?.message ?? 'Try again.'); }
   }, [silencedPostIds]);
 
-  const handleDeletePost = useCallback((p: Post) => {
-    Alert.alert('Delete post?', 'This cannot be undone.', [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Delete', style: 'destructive',
-        onPress: async () => {
-          warning();
-          try {
-            await deleteDoc(doc(db, 'Posts', p.id));
-            setPosts((prev) => prev.filter((post) => post.id !== p.id));
-          } catch (e: any) { Alert.alert('Failed', e?.message ?? 'Try again.'); }
-        },
-      },
-    ]);
-  }, []);
 
-  const handleStartEdit = useCallback((p: Post) => {
-    setEditingPost(p);
-    setEditTitle(p.title || '');
-    setEditContent(p.content);
-    setEditUrl(p.url || '');
-  }, []);
 
-  const handleSaveEdit = useCallback(async () => {
-    press();
-    if (!editingPost) return;
-    const content = editContent.trim();
-    if (!content) { Alert.alert('Content required'); return; }
-    setEditSaving(true);
-    try {
-      const updates: any = { content, title: editTitle.trim() || '' };
-      if (editUrl.trim()) updates.url = editUrl.trim();
-      else updates.url = '';
-      await updateDoc(doc(db, 'Posts', editingPost.id), updates);
-      setPosts((prev) => prev.map((p) => p.id === editingPost.id
-        ? { ...p, content, title: updates.title, url: updates.url || undefined }
-        : p
-      ));
-      setEditingPost(null);
-    } catch (e: any) {
-      Alert.alert('Failed', e?.message ?? 'Try again.');
-    } finally {
-      setEditSaving(false);
-    }
-  }, [editingPost, editTitle, editContent, editUrl]);
 
   // ── render ──────────────────────────────────────────────────────────────────
   // Not while a comment thread is open: the skeleton has no comments modal, so a background reload
@@ -1151,7 +1134,19 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
             </View>
           )}
           ListEmptyComponent={
-            online && isPublic ? (
+            online && loadFailed ? (
+              <View style={styles.emptyState}>
+                <Text style={styles.emptyIcon}>⚠️</Text>
+                <Text style={[styles.emptyTitle, { color: tc.text }]}>Couldn{'’'}t load posts</Text>
+                <Pressable
+                  onPress={() => { tap(); initialLoadRef.current?.(); }}
+                  style={({ pressed }) => [styles.emptyBtn, { backgroundColor: tc.primary }, pressed && { opacity: 0.85 }]}
+                  accessibilityRole="button"
+                >
+                  <Text style={styles.emptyBtnTxt}>Try again</Text>
+                </Pressable>
+              </View>
+            ) : online && isPublic ? (
               <View style={styles.emptyState}>
                 <Text style={styles.emptyIcon}>🔎</Text>
                 <Text style={[styles.emptyTitle, { color: tc.text }]}>No public posts yet</Text>
@@ -1167,7 +1162,7 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
                   Posts from your friends will show up here. Add some friends to get started.
                 </Text>
                 <Pressable
-                  onPress={() => { tap(); router.push('/friends'); }}
+                  onPress={() => { tap(); goTab('/friends'); }}
                   style={({ pressed }) => [styles.emptyBtn, { backgroundColor: tc.primary }, pressed && { opacity: 0.85 }]}
                 >
                   <Text style={styles.emptyBtnTxt}>Find Friends</Text>
@@ -1183,13 +1178,25 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
               </View>
             )
           }
+          extraData={pendingUndo}
           renderItem={({ item }) => {
-            const commentsVisible = item.commentsEnabled !== false && item.authorCommentsEnabled === true;
+            // Deleted while on this screen: its Undo row, in its place (lib/pendingUndo).
+            const held = pendingUndo.get(`post:${item.id}`);
+            if (held) {
+              return (
+                <UndoRow
+                  label={held.label}
+                  onUndo={() => undoPending(`post:${item.id}`)}
+                  style={[styles.postContainer, { backgroundColor: tc.postBg, borderColor: tc.border, paddingVertical: 4 }]}
+                />
+              );
+            }
+            const commentsVisible = commentsOnFor(item.commentsEnabled, item.authorCommentsEnabled);
             return (
               // The whole card opens the thread (inner pressables like the author link and the
               // menu dots still win their own taps), matching what users expect from a feed.
               <Pressable
-                onPress={() => { tap(); setSelectedPost(item); }}
+                onPress={() => { tap(); setOpenOn('post'); setSelectedPost(item); }}
                 style={({ pressed }) => [
                   styles.postContainer,
                   { backgroundColor: tc.postBg, borderColor: tc.border },
@@ -1207,6 +1214,7 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
                   </Pressable>
                   <Text style={[styles.postWhen, { color: tc.subtle }]} accessibilityLabel={item.createdAt.toLocaleString()}>
                     {` · ${shortWhen(item.createdAt)}`}
+                    {item.authorUid === auth.currentUser?.uid ? ` · ${visibilityLabel(effectiveVisibility(item.visibility ?? 'friends', isPublicAuthor))}` : ''}
                   </Text>
                   <Pressable
                     onPress={() => { tap(); setMenuFor(item); }}
@@ -1221,7 +1229,7 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
                 </View>
 
                 {item.complaint ? (
-                  <View style={styles.complaintTag} accessibilityLabel={`Complaint, ${Math.max(1, Math.min(4, item.spice ?? 1))} of 5 peppers`}>
+                  <View style={styles.complaintTag} accessibilityLabel={`Complaint, ${Math.max(1, Math.min(4, item.spice ?? 1))} peppers`}>
                     <Text style={styles.complaintTagPeppers}>{'🌶️'.repeat(Math.max(1, Math.min(4, item.spice ?? 1)))}</Text>
                     <Text style={styles.complaintTagTxt}>
                       Complaint{item.feedHidden ? ' · only you see it here' : ''}
@@ -1229,19 +1237,25 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
                   </View>
                 ) : null}
                 {item.title ? (
-                  <Text selectable style={[styles.postTitle, { color: tc.text }]} numberOfLines={2}>{item.title}</Text>
+                  <Text style={[styles.postTitle, { color: tc.text }]} numberOfLines={2}>{item.title}</Text>
                 ) : null}
 
                 {item.url ? <LinkPreview url={item.url} /> : null}
 
                 {/* A long post shows its opening and a "Read more": the feed stays scannable, and
                     the whole thing is one tap away without leaving the list. */}
+                {/* A post that shares a list may have no words of its own. */}
+                {item.content ? (
                 <LinkifiedText
                   text={item.content}
                   style={[styles.postContent, { color: tc.text }]}
                   linkColor={tc.linkText}
+                  // Selectable text takes the touch on iOS, so a tap on the words never reached the
+                  // card. The words can be selected in the opened post instead.
+                  selectable={false}
                   numberOfLines={isLong(item.content) && !expanded.has(item.id) ? CLAMP_LINES : undefined}
                 />
+                ) : null}
                 {isLong(item.content) && !expanded.has(item.id) ? (
                   <Pressable
                     onPress={() => { tap(); setExpanded((prev) => new Set(prev).add(item.id)); }}
@@ -1253,10 +1267,19 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
                   </Pressable>
                 ) : null}
 
+                {/* A post that shares a list shows the list, under the author's words. */}
+                <PostList
+                  url={item.url}
+                  authorUid={item.authorUid}
+                  postId={item.id}
+                  takeSuggestions={item.takeSuggestions}
+                  onCollapse={() => listRef.current?.scrollToItem({ item, viewPosition: 0, animated: true })}
+                />
+
                 <View style={styles.postFooter}>
                   {commentsVisible ? (
                     <Pressable
-                      onPress={() => { tap(); setSelectedPost(item); }}
+                      onPress={() => { tap(); setOpenOn('comments'); setSelectedPost(item); }}
                       hitSlop={8}
                       style={({ pressed }) => [styles.viewCommentsBtn, pressed && { opacity: 0.7 }]}
                     >
@@ -1286,15 +1309,15 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
             )
           }
         />
-        {/* New post: the floating button, bottom right, where a thumb already is. */}
+        {/* New post: the floating button, bottom right, in the Feed tab's orange. */}
         {isPublic ? null : (
           <Pressable
             onPress={() => { tap(); router.navigate('/create-post'); }}
-            style={({ pressed }) => [styles.fab, { bottom: 64 + Math.max(insets.bottom, 8) + 16 }, pressed && { opacity: 0.85, transform: [{ scale: 0.96 }] }]}
+            style={({ pressed }) => [styles.fab, { bottom: 64 + Math.max(insets.bottom, 8) + 20 }, pressed && { opacity: 0.85, transform: [{ scale: 0.96 }] }]}
             accessibilityRole="button"
             accessibilityLabel="Write a new post"
           >
-            <Ionicons name="create" size={26} color="#fff" />
+            <Ionicons name="create" size={30} color="#fff" />
           </Pressable>
         )}
         <BottomBar />
@@ -1302,74 +1325,38 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
 
       {/* Comments Modal */}
       <Modal visible={!!selectedPost} animationType="fade" transparent onRequestClose={() => setSelectedPost(null)}>
-        {selectedPost && <PostComments post={selectedPost} targetCommentId={targetCommentId} onClose={() => { setSelectedPost(null); setTargetCommentId(undefined); }} />}
+        {selectedPost && (
+          <PostComments
+            post={selectedPost}
+            openOn={openOn}
+            targetCommentId={targetCommentId}
+            onClose={() => { setSelectedPost(null); setTargetCommentId(undefined); }}
+            onOpenProfile={selectedPost.authorUsernameSlug ? () => { const slug = selectedPost.authorUsernameSlug; setSelectedPost(null); setTargetCommentId(undefined); router.push(`/profile/${slug}`); } : undefined}
+          />
+        )}
       </Modal>
 
-      {/* Post Action Menu */}
-      <Modal visible={!!menuFor} animationType="fade" transparent onRequestClose={() => setMenuFor(null)}>
-        <Pressable style={[styles.menuBackdrop, { backgroundColor: tc.backdrop }]} onPress={() => setMenuFor(null)}>
-          <Pressable style={[styles.menuSheet, { backgroundColor: tc.card }]} onPress={(e) => e.stopPropagation()}>
-            {menuFor?.authorUid === auth.currentUser?.uid ? (
-              <Pressable style={styles.menuRow} onPress={() => { const p = menuFor; setMenuFor(null); if (p) handleStartEdit(p); }}>
-                <Text style={[styles.menuText, { color: tc.text }]}>Edit post</Text>
-              </Pressable>
-            ) : null}
-
-            {menuFor?.authorUid === auth.currentUser?.uid ? (
-              <Pressable style={styles.menuRow} onPress={() => { const p = menuFor; setMenuFor(null); if (p) handleDeletePost(p); }}>
-                <Text style={[styles.menuText, { color: tc.danger }]}>Delete post</Text>
-              </Pressable>
-            ) : null}
-
-            {menuFor?.authorUid === auth.currentUser?.uid && myGlobalCommentsEnabled ? (
-              <Pressable style={styles.menuRow} onPress={() => { selection(); if (menuFor) handleToggleComments(menuFor); setMenuFor(null); }}>
-                <Text style={[styles.menuText, { color: tc.text }]}>{menuFor?.commentsEnabled !== false ? 'Turn off comments' : 'Turn on comments'}</Text>
-              </Pressable>
-            ) : null}
-
-            {/* A public author's post has a web page anyone can open (lib/outsideLinks). */}
-            {menuFor?.isPublic && !menuFor.feedHidden && !menuFor.complaint ? (
-              <Pressable
-                style={styles.menuRow}
-                onPress={async () => {
-                  const p = menuFor;
-                  setMenuFor(null);
-                  if (!p) return;
-                  const res = await sharePostLink(p.id);
-                  if (res === 'copied') Alert.alert('Link copied');
-                  else if (res === 'private') Alert.alert("Can't share this one", 'Only posts from a public profile have a link.');
-                }}
-              >
-                <Text style={[styles.menuText, { color: tc.text }]}>Share link</Text>
-              </Pressable>
-            ) : null}
-
-            {menuFor?.authorUid !== auth.currentUser?.uid ? (
-              <Pressable style={styles.menuRow} onPress={() => { const p = menuFor; setMenuFor(null); if (p) handleReport(p); }}>
-                <Text style={[styles.menuText, { color: tc.text }]}>Report</Text>
-              </Pressable>
-            ) : null}
-
-            {menuFor?.authorUid !== auth.currentUser?.uid ? (
-              <Pressable style={styles.menuRow} onPress={() => { const p = menuFor; setMenuFor(null); if (p) handleBlock(p); }}>
-                <Text style={[styles.menuText, { color: tc.text }]}>Block user</Text>
-              </Pressable>
-            ) : null}
-
-            {menuFor?.authorUid !== auth.currentUser?.uid && (profile as any)?.commentOnCommentNotify ? (
-              <Pressable style={styles.menuRow} onPress={() => { selection(); const p = menuFor; setMenuFor(null); if (p) handleToggleSilencePost(p); }}>
-                <Text style={[styles.menuText, { color: tc.text }]}>
-                  {menuFor && silencedPostIds.has(menuFor.id) ? 'Unsilence comment notifications' : 'Silence comment notifications'}
-                </Text>
-              </Pressable>
-            ) : null}
-
-            <Pressable style={[styles.menuRow, styles.menuCancel, { borderTopColor: tc.border }]} onPress={() => { tap(); setMenuFor(null); }}>
-              <Text style={[styles.menuText, { color: tc.text }]}>Cancel</Text>
-            </Pressable>
-          </Pressable>
-        </Pressable>
-      </Modal>
+      {/* Post Action Menu: the same rows on every screen (components/PostMenu). */}
+      {(() => {
+        const p = menuFor;
+        const mine = !!p && p.authorUid === auth.currentUser?.uid;
+        const act = p ? { id: p.id, authorUid: p.authorUid, authorName: p.authorUsername, title: p.title, content: p.content, url: p.url } : null;
+        return (
+          <PostMenu
+            visible={!!p}
+            onClose={() => setMenuFor(null)}
+            mine={mine}
+            onShare={p && p.visibility !== 'me' && act ? () => { sharePost(act); } : undefined}
+            onEdit={p ? () => setEditingPost(p) : undefined}
+            comments={p ? { label: commentsRowLabel(commentsOnFor(p.commentsEnabled, myGlobalCommentsEnabled)), onPress: () => handleToggleComments(p) } : undefined}
+            visibility={p && !p.complaint ? { current: p.visibility ?? 'friends', isPublicAuthor, onPick: (v) => handleSetVisibility(p, v) } : undefined}
+            onDelete={act ? () => deletePost(act, undoOwner, () => setPosts((prev) => prev.filter((x) => x.id !== act.id))) : undefined}
+            silence={p && (profile as any)?.commentOnCommentNotify ? { label: silencedPostIds.has(p.id) ? 'Unsilence comment notifications' : 'Silence comment notifications', onPress: () => handleToggleSilencePost(p) } : undefined}
+            onReport={act ? () => reportPost(act) : undefined}
+            onBlock={act ? () => blockAuthor(act) : undefined}
+          />
+        );
+      })()}
 
       {/* Personal feed filter (Brian-only for now): hide chosen friends from THIS device's feed
           view. Display preference only, nothing written server-side, friendships untouched. */}
@@ -1414,72 +1401,11 @@ export function FeedScreen({ mode }: { mode: FeedMode }) {
         </Pressable>
       </Modal>
 
-      {/* Edit Post Modal. Cancel/Save live in a HEADER row so they are always visible above the
-          keyboard (the old bottom action row disappeared behind it, leaving no way out), and the
-          iOS accessory bar adds a Done key to dismiss the keyboard itself. */}
-      <Modal visible={!!editingPost} animationType="slide" transparent onRequestClose={() => setEditingPost(null)}>
-        <KeyboardAvoidingView
-          style={[styles.editBackdrop, { backgroundColor: tc.backdrop }]}
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-        >
-          <View style={[styles.editCard, { backgroundColor: tc.card }]}>
-            <View style={styles.editHeaderRow}>
-              <Pressable onPress={() => { tap(); Keyboard.dismiss(); setEditingPost(null); }} hitSlop={8} style={styles.editHeaderBtn}>
-                <Text style={[styles.editCancelTxt, { color: tc.subtle }]}>Cancel</Text>
-              </Pressable>
-              <Text style={[styles.editModalTitle, { color: tc.text }]}>Edit Post</Text>
-              <Pressable onPress={handleSaveEdit} disabled={editSaving} hitSlop={8} style={[styles.editHeaderBtn, styles.editHeaderBtnRight]}>
-                <Text style={[styles.editSaveHeaderTxt, { color: tc.primary }, editSaving && { opacity: 0.6 }]}>
-                  {editSaving ? 'Saving…' : 'Save'}
-                </Text>
-              </Pressable>
-            </View>
-            <TextInput
-              style={[styles.editInput, { backgroundColor: tc.inputBg, borderColor: tc.border, color: tc.text }]}
-              placeholder="Title (optional)"
-              placeholderTextColor={tc.subtle}
-              value={editTitle}
-              onChangeText={setEditTitle}
-              maxLength={200}
-            />
-            <TextInput
-              style={[styles.editInput, { minHeight: 120, maxHeight: 260, textAlignVertical: 'top', backgroundColor: tc.inputBg, borderColor: tc.border, color: tc.text }]}
-              placeholder="What's on your mind?"
-              placeholderTextColor={tc.subtle}
-              value={editContent}
-              onChangeText={setEditContent}
-              multiline
-              // Same ceiling as create-post (~10k chars): the old 2000 cap could block edits to
-              // long posts that were perfectly legal to write.
-              maxLength={10000}
-            />
-            <TextInput
-              style={[styles.editInput, { backgroundColor: tc.inputBg, borderColor: tc.border, color: tc.text }]}
-              placeholder="Link (optional)"
-              placeholderTextColor={tc.subtle}
-              value={editUrl}
-              onChangeText={setEditUrl}
-              autoCapitalize="none"
-              keyboardType="url"
-              maxLength={500}
-            />
-            {/* Dismiss-keyboard icon, in flow so it never overlaps an input (the card is centered,
-                not keyboard-flush). Replaces the iOS InputAccessoryView Done bar, which renders
-                blank on the new architecture. */}
-            {kbVisible && (
-              <Pressable
-                onPress={() => { tap(); Keyboard.dismiss(); }}
-                hitSlop={12}
-                style={styles.kbDismissBtn}
-                accessibilityRole="button"
-                accessibilityLabel="Dismiss keyboard"
-              >
-                <MaterialCommunityIcons name="keyboard-close-outline" size={26} color={tc.subtle} />
-              </Pressable>
-            )}
-          </View>
-        </KeyboardAvoidingView>
-      </Modal>
+      <EditPostModal
+        post={editingPost}
+        onClose={() => setEditingPost(null)}
+        onSaved={(id, next) => setPosts((prev) => prev.map((x) => (x.id === id ? { ...x, ...next } : x)))}
+      />
     </>
   );
 }
@@ -1500,7 +1426,7 @@ const styles = StyleSheet.create({
   headerIcons: { position: 'absolute', right: 0, flexDirection: 'row', alignItems: 'center', gap: 8 },
   headerIconBtn: { width: 34, height: 34, borderRadius: 17, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
   fab: {
-    position: 'absolute', right: 16, width: 58, height: 58, borderRadius: 29, backgroundColor: '#A855F7',
+    position: 'absolute', right: 20, width: 66, height: 66, borderRadius: 33, backgroundColor: '#DB5209',
     alignItems: 'center', justifyContent: 'center',
     shadowColor: '#000', shadowOpacity: 0.3, shadowRadius: 8, shadowOffset: { width: 0, height: 4 }, elevation: 6,
   },
@@ -1508,7 +1434,6 @@ const styles = StyleSheet.create({
   readMoreBtn: { alignSelf: 'flex-start', marginBottom: 6 },
   readMoreTxt: { fontSize: 14, fontWeight: '700' },
   headerBtnRow: { flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 8 },
-  newPostBtn: { flexDirection: 'row', alignItems: 'center', gap: 5, backgroundColor: '#A855F7' },
   filterBtn: { paddingHorizontal: 12, paddingVertical: 8, borderRadius: 10, borderWidth: 1 },
   filterBtnText: { fontWeight: '800' },
   filterTitle: { fontSize: 16, fontWeight: '800', textAlign: 'center', paddingTop: 10, paddingBottom: 4 },

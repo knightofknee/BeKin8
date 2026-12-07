@@ -1,20 +1,21 @@
 import React, { useState } from "react";
-import { View, Text, StyleSheet, Pressable, ActivityIndicator, Switch, ScrollView, Share, Platform } from "react-native";
+import { View, Text, StyleSheet, Pressable, ActivityIndicator, Switch, ScrollView, Share, Platform, Alert } from "react-native";
+import { shareMyFriendLink } from "../../lib/shareInvite";
 import { WEB_WHITE_KNOB } from "@/components/ui/webSwitch";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
-import { auth, db } from "../firebase.config";
+import { auth, db } from "../../firebase.config";
 import { doc, onSnapshot, setDoc, serverTimestamp } from "firebase/firestore";
 import { Ionicons } from "@expo/vector-icons";
-import BottomBar from "../components/BottomBar";
-import { SCREEN_PAD } from "../components/ui/layout";
-import { useAuth } from "../providers/AuthProvider";
-import { useTheme } from "../providers/ThemeProvider";
-import { ensureNotifyPermission } from "../lib/notifyPermission";
-import { useTourTarget } from "../providers/TourProvider";
-import { tap, selection } from '../utils/haptics';
-import { logout } from '../lib/logout';
-import { buildInviteUrl, prefetchMyInviteCode } from '../lib/inviteLink';
+import BottomBar from "../../components/BottomBar";
+import { SCREEN_PAD } from "../../components/ui/layout";
+import { useAuth } from "../../providers/AuthProvider";
+import { useTheme } from "../../providers/ThemeProvider";
+import { ensureNotifyPermission } from "../../lib/notifyPermission";
+import { useTourTarget } from "../../providers/TourProvider";
+import { tap, selection } from '../../utils/haptics';
+import { logout } from '../../lib/logout';
+import { buildInviteUrl, prefetchMyInviteCode } from '../../lib/inviteLink';
 
 const APP_STORE_URL = 'https://apps.apple.com/app/id6746952014';
 const PLAY_STORE_URL = 'https://play.google.com/store/apps/details?id=com.waldgrave.bekin';
@@ -37,7 +38,11 @@ export default function SettingsScreen() {
     const uid = auth.currentUser?.uid;
     const code = uid ? await prefetchMyInviteCode(uid) : null;
     try {
-      if (code) {
+      if (code && uid && Platform.OS === "web") {
+        // Browsers without a share sheet (most desktops): the link is copied, and says so. Before,
+        // the share call just failed and the button looked dead.
+        if ((await shareMyFriendLink(uid, code, "settings")) === "copied") Alert.alert("Link copied");
+      } else if (code) {
         const url = buildInviteUrl(code);
         // iOS shares a URL as a rich link; Android ignores `url`, so the link is the message.
         await (Platform.OS === "ios" ? Share.share({ url }) : Share.share({ message: url }));
@@ -53,7 +58,7 @@ export default function SettingsScreen() {
   const [commentsEnabled, setCommentsEnabled] = useState(false);
   const [commentsBusy, setCommentsBusy] = useState(false);
   // Notification toggles
-  const [commentNotify, setCommentNotify] = useState(false);
+  const [commentNotify, setCommentNotify] = useState(true);
   const [commentNotifyBusy, setCommentNotifyBusy] = useState(false);
   const [postCommentNotify, setPostCommentNotify] = useState(false);
   const [postCommentNotifyBusy, setPostCommentNotifyBusy] = useState(false);
@@ -82,7 +87,8 @@ export default function SettingsScreen() {
     if (!uid) return;
     // RSVP comment notify lives on users/{uid}.commentNotify
     const unsubUser = onSnapshot(doc(db, "users", uid), (snap) => {
-      if (snap.exists()) setCommentNotify(!!(snap.data() as any)?.commentNotify);
+      // On unless switched off (never set counts as on, like the server: beacon chats are group texts).
+      setCommentNotify((snap.exists() ? (snap.data() as any)?.commentNotify : undefined) !== false);
     });
     // Post-comment prefs live on Profiles/{uid}
     const unsubProfile = onSnapshot(doc(db, "Profiles", uid), (snap) => {
@@ -239,15 +245,19 @@ export default function SettingsScreen() {
   return (
     <>
       <SafeAreaView style={[s.safe, { backgroundColor: tc.bg }]} edges={["top", "left", "right"]}>
-        {/* Header: Back on the LEFT, Settings title centered, Log out on the RIGHT. Left/right
-            slots are equal-width so the title stays optically centered. */}
+        {/* Header: Settings title centered, Log out on the RIGHT. Settings is a tab, so no Back;
+            the empty left slot matches the right one so the title stays optically centered. */}
         <View style={[s.header, { backgroundColor: tc.card, borderBottomColor: tc.border }]}>
-          <Pressable onPress={() => { tap(); router.back(); }} hitSlop={8} style={s.headerSlotLeft}>
-            <Text style={[s.back, { color: tc.primary }]}>{`← Back`}</Text>
-          </Pressable>
+          <View style={s.headerSlotLeft} />
           <Text style={[s.title, { color: tc.text }]}>Settings</Text>
           <Pressable
-            onPress={async () => { tap(); await logout(); }}
+            onPress={() => {
+              tap();
+              Alert.alert("Log out?", undefined, [
+                { text: "Cancel", style: "cancel" },
+                { text: "Log out", style: "destructive", onPress: () => { logout(); } },
+              ]);
+            }}
             hitSlop={8}
             style={s.headerSlotRight}
             accessibilityRole="button"
@@ -342,7 +352,7 @@ export default function SettingsScreen() {
           <View style={[s.row, s.rowBetween, { borderBottomColor: tc.border }]}>
             <View style={{ flex: 1, paddingRight: 12 }}>
               <Text style={[s.link, { color: tc.primary }]}>New post notifications</Text>
-              <Text style={[s.subtle, { color: tc.subtle }]}>Get notified when a friend who you have notifications turned on for posts</Text>
+              <Text style={[s.subtle, { color: tc.subtle }]}>Get notified when a friend you turned notifications on for makes a post</Text>
             </View>
             <Switch
               value={newPostNotify}

@@ -58,7 +58,7 @@ export default function StokeModal({ visible, beaconId, currentMessage, onClose 
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.overlay}>
+      <KeyboardAvoidingView behavior="padding" style={styles.overlay}>
         <View style={[styles.card, { backgroundColor: colors.card }]}>
           <Text style={[styles.title, { color: colors.text }]}>Stoke the fire</Text>
           <Text style={[styles.body, { color: colors.subtle }]}>

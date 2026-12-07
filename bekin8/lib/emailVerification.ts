@@ -80,11 +80,14 @@ export async function resendVerification(user: User): Promise<{ ok: boolean; wai
   if (lastResendAtMs > 0 && sinceLast < RESEND_THROTTLE_MS) {
     return { ok: false, waitSeconds: Math.ceil((RESEND_THROTTLE_MS - sinceLast) / 1000) };
   }
+  // Stamped before the send, so a quick second tap is throttled instead of sending another email.
+  const prev = lastResendAtMs;
+  lastResendAtMs = now;
   try {
     await sendEmailVerification(user);
-    lastResendAtMs = now;
     return { ok: true };
   } catch (err) {
+    lastResendAtMs = prev; // a failed send does not count against the throttle
     if (__DEV__) console.warn("[emailVerification] resend failed:", err);
     return { ok: false };
   }

@@ -110,7 +110,7 @@ async function backfillPosts(text) {
       const tokens = text.postSearchTokens(data.title, data.content);
       if (!sameList(data.searchTokens, tokens)) patch.searchTokens = tokens;
       const per = await commentsPerCommenter(d.ref, String(data.author || ''));
-      const score = text.topScore(createdMsOf(data, d.createTime), text.engagementPoints(per));
+      const score = text.topScore(createdMsOf(data, d.createTime), text.engagementPoints(per) + text.likePoints(data.likeCount));
       if (data.topScore !== score) patch.topScore = score;
       if (Object.keys(patch).length > 0) writes.push({ ref: d.ref, data: patch });
     }));

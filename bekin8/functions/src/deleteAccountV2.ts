@@ -45,12 +45,19 @@ async function deleteSubcollectionDocs(parentPath: string, subcol: string, pageS
 
 /** Delete by query with operator support. Returns true on success. */
 type Op = FirebaseFirestore.WhereFilterOp;
-async function deleteByQuery(colPath: string, field: string, op: Op, value: any, pageSize = 300): Promise<boolean> {
+// `recursive`: also delete everything under each doc. A plain delete leaves subcollections behind
+// (a beacon's chat and votes, a post's comments and likes, much of it written by other people).
+async function deleteByQuery(colPath: string, field: string, op: Op, value: any, pageSize = 300, recursive = false): Promise<boolean> {
   try {
     while (true) {
       const q = db.collection(colPath).where(field, op, value).limit(pageSize);
       const snap = await q.get();
       if (snap.empty) break;
+      if (recursive) {
+        for (const d of snap.docs) await db.recursiveDelete(d.ref);
+        if (snap.size < pageSize) break;
+        continue;
+      }
       const batch = db.batch();
       snap.docs.forEach((d) => batch.delete(d.ref));
       await batch.commit();
@@ -222,8 +229,8 @@ export const deleteAccountDataV2 = onCall({ enforceAppCheck: true, timeoutSecond
   // 1) Erase authored content (PII). collectionGroup sweeps hit comments/chat wherever
   //    they are nested. Comments: Posts/{postId}/comments/* with field authorUid.
   //    Chat: Beacons/{beaconId}/ChatMessages/* with field authorUid.
-  record('posts', await deleteByQuery('Posts', 'author', '==', uid));
-  record('posts-authorUid', await deleteByQuery('Posts', 'authorUid', '==', uid));
+  record('posts', await deleteByQuery('Posts', 'author', '==', uid, 300, true));
+  record('posts-authorUid', await deleteByQuery('Posts', 'authorUid', '==', uid, 300, true));
   record('comments', await deleteByCollectionGroup('comments', 'authorUid', '==', uid));
   record('chatMessages', await deleteByCollectionGroup('ChatMessages', 'authorUid', '==', uid));
   // RSVP "im-in" system chat messages carry actorUid/actorName (no authorUid), so sweep those too,
@@ -231,7 +238,11 @@ export const deleteAccountDataV2 = onCall({ enforceAppCheck: true, timeoutSecond
   record('chatMessages-actor', await deleteByCollectionGroup('ChatMessages', 'actorUid', '==', uid));
   // Time votes cast in other people's beacons name the voter (uid + name).
   record('timeVotes', await deleteTimeVotes(uid));
-  record('beacons', await deleteByQuery('Beacons', 'ownerUid', '==', uid));
+  record('beacons', await deleteByQuery('Beacons', 'ownerUid', '==', uid, 300, true));
+  // Other people's bells: entries this user caused (friend requests, follows, RSVPs) name them.
+  record('activity-actor', await deleteByCollectionGroup('activity', 'actorUid', '==', uid));
+  // Suggestions they made on other people's lists carry their name (doc id and `uid` = them).
+  record('listSuggestions', await deleteByCollectionGroup('suggestions', 'uid', '==', uid));
   // Share links and group invites they made, and their membership of anyone else's invite group.
   record('beaconShares-owned', await deleteByQuery('BeaconShares', 'ownerUid', '==', uid));
   record('beaconShares-member', await removeUidFromShareGroups(uid));
@@ -268,13 +279,20 @@ export const deleteAccountDataV2 = onCall({ enforceAppCheck: true, timeoutSecond
   } catch (err) {
     logger.error('deleteAccount: UCS cleanup failed', { uid, err });
   }
-  const userSubcols = ['friends', 'friendSubscriptions', 'pushTokens', 'blocks', 'silencedPosts', 'complaints', 'friendNotices', 'activity'];
+  // likedPosts: deleting each one also fires onPostLikeWritten, which drops the like from the post's count.
+  const userSubcols = ['friends', 'friendSubscriptions', 'pushTokens', 'blocks', 'silencedPosts', 'complaints', 'friendNotices', 'activity', 'likedPosts', 'hiddenPosts', 'mutedBeacons'];
   for (const sc of userSubcols) {
     record(`user-subcol:${sc}`, await deleteSubcollectionDocs(userRoot, sc));
   }
   record('user-root', await deleteDocIfExists(userRoot));
 
   // 5) Top-level docs owned by user + invite code cleanup.
+  // The profile's lists (Profiles/{uid}/lists) are their own docs: deleting the profile leaves them.
+  // Recursive: each list's suggestions (other people's names and words) go with it.
+  record('profile-lists', await db.recursiveDelete(db.collection(`Profiles/${uid}/lists`)).then(() => true, (e) => {
+    logger.error('deleteAccount: profile lists cleanup failed', { uid, e });
+    return false;
+  }));
   record('profile', await deleteDocIfExists(`Profiles/${uid}`));
   record('friends-doc', await deleteDocIfExists(`Friends/${uid}`));
   for (const inviteCode of inviteCodes) {

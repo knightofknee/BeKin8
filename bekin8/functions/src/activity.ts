@@ -8,6 +8,8 @@
 //   post_comment  the post, at the comment            data: { postId, commentId }
 //   follow        the follower's profile               data: { username }
 //   friend        the Friends tab (joined / accepted / asked)   data: { username? }
+//   list_suggestion   someone suggested something for my list   data: { username, list, postId? }
+//   suggestion_added  the owner added my suggestion              data: { username, list, postId? }
 //
 // There is no opt out: everyone gets the list. (users/{uid}.activityOff was one once; it is ignored.)
 // Entries carry expiresAt (60 days) for a Firestore TTL policy on the `activity` collection group.
@@ -22,7 +24,7 @@ const db = getFirestore(app);
 const KEEP_MS = 60 * 24 * 3_600_000;
 
 export type Activity = {
-  type: 'post_comment' | 'follow' | 'friend';
+  type: 'post_comment' | 'follow' | 'friend' | 'list_suggestion' | 'suggestion_added';
   title: string;
   body?: string;
   data?: Record<string, string>;

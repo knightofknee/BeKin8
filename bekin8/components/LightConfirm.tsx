@@ -26,6 +26,8 @@ export type LightAsk = {
   test?: boolean;
   /** Putting the beacon OUT: a doused badge with smoke rising, and "Put it out" for the yes. */
   out?: boolean;
+  /** A third way out, drawn full width above Cancel / Light (e.g. "Add a friend" with nobody to tell). */
+  alt?: { label: string; onPress: () => void };
 };
 
 type Props = {
@@ -211,6 +213,17 @@ export default function LightConfirm({ ask, onCancel, onConfirm, reduceMotion = 
             <Text key={i} style={[st.line, { color: i === 0 && !a.people.length ? colors.text : colors.subtle }]}>{line}</Text>
           ))}
 
+          {a.alt ? (
+            <Pressable
+              onPress={a.alt.onPress}
+              style={({ pressed }) => [st.alt, { backgroundColor: colors.primary }, pressed && { opacity: 0.85 }]}
+              accessibilityRole="button"
+            >
+              <Ionicons name="person-add" size={18} color="#fff" />
+              <Text style={[st.btnTxt, { color: '#fff' }]}>{a.alt.label}</Text>
+            </Pressable>
+          ) : null}
+
           <View style={st.row}>
             <Pressable
               onPress={onCancel}
@@ -256,6 +269,7 @@ const st = StyleSheet.create({
   chipTxt: { fontSize: 15, fontWeight: '700', flexShrink: 1 },
   line: { fontSize: 14, lineHeight: 20, textAlign: 'center', marginTop: 12 },
   row: { flexDirection: 'row', gap: 12, marginTop: 18 },
+  alt: { minHeight: 50, borderRadius: 14, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 8, marginTop: 16 },
   btn: { flex: 1, minHeight: 50, borderRadius: 14, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 7 },
   cancel: { borderWidth: 1 },
   light: { flex: 1.5 },

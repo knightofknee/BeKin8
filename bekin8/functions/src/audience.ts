@@ -165,6 +165,14 @@ export async function postAudienceFor(
   return { audience, isPublic: await isPublicProfile(ownerUid) };
 }
 
+export type PostVisibility = 'public' | 'friends' | 'me';
+
+/** The author's choice on a post. Anything else, including no field at all, is friends only. */
+export function visibilityOf(data: any): PostVisibility {
+  const v = data?.visibility;
+  return v === 'public' || v === 'me' ? v : 'friends';
+}
+
 /**
  * The audience fields for ONE post.
  *
@@ -181,12 +189,32 @@ export function postAudienceFields(
   ownerUid: string,
   post: { audience: string[]; isPublic: boolean }
 ): Record<string, unknown> {
+  // `visibility` (2026-12-03) is the author's choice for ONE post, when writing it or later:
+  //   'public'   everyone, but only while the author's profile is public
+  //   'friends'  the audience list only. ALSO what a post with no choice on it means: nothing is
+  //              public unless it was marked public.
+  //   'me'       the author alone
+  // Everything that serves public content (Search, a follower's feed, a stranger's view of the
+  // profile, the web pages, the follower comment rule) reads the server-only `public` flag, and
+  // everything else reads the audience lists, so stamping them here is the whole enforcement.
+  const vis = visibilityOf(data);
+  const isPublic = post.isPublic && vis === 'public';
+  if (vis === 'me') {
+    return {
+      audienceUids: [ownerUid],
+      public: false,
+      ...(data?.profileAudienceUids !== undefined ? { profileAudienceUids: FieldValue.delete() } : {}),
+    };
+  }
   if (data?.feedHidden === true) {
-    return { audienceUids: [ownerUid], profileAudienceUids: post.audience, public: post.isPublic };
+    // Never public (Brian, 2026-12-05): a complaint kept out of feeds is seen on BeKin through
+    // the author's profile only, by the people who may see that profile. Its public life is on
+    // the Universal Complaint System, under the anonymous name.
+    return { audienceUids: [ownerUid], profileAudienceUids: post.audience, public: false };
   }
   return {
     audienceUids: post.audience,
-    public: post.isPublic,
+    public: isPublic,
     ...(data?.profileAudienceUids !== undefined ? { profileAudienceUids: FieldValue.delete() } : {}),
   };
 }
@@ -271,6 +299,26 @@ async function restampOwnerOnce(
     for (const w of group) batch.set(w.ref, w.data, { merge: true });
     await batch.commit();
     written += group.length;
+  }
+  // Chat messages carry their own copy of the beacon's audience (the read rule checks the copy, not
+  // the beacon). Rewriting only the beacon left the chat behind: a friend added after the first
+  // message could open the chat but saw none of it, and nobody who had RSVP'd. Only beacons still
+  // running, and only when the membership really changed, so a graph edit stays cheap.
+  const nowMs = Date.now();
+  for (const d of beacons.docs) {
+    const data = d.data() as any;
+    const expMs = data?.expiresAt?.toMillis?.() ?? 0;
+    if (expMs ? expMs < nowMs : data?.active !== true) continue;
+    const extra: string[] = Array.isArray(data?.rallyUids) ? data.rallyUids : [];
+    const next = extra.length ? Array.from(new Set([...audience, ...extra])) : audience;
+    if (sameMembers(Array.isArray(data?.audienceUids) ? data.audienceUids : [], next)) continue;
+    const msgs = await d.ref.collection('ChatMessages').get();
+    for (const group of chunk(msgs.docs, BATCH_LIMIT)) {
+      const batch = db.batch();
+      for (const m of group) batch.update(m.ref, { audienceUids: next });
+      await batch.commit();
+      written += group.length;
+    }
   }
   return { written, post };
 }
@@ -454,6 +502,48 @@ export const onProfilePublicToggled = onDocumentUpdated('Profiles/{uid}', async 
     logger.info('audience: public flag toggled', { uid, after, docsRestamped: docs });
   } catch (err) {
     logger.error('onProfilePublicToggled failed', { uid, err });
+  }
+});
+
+/**
+ * The author changed who sees one post (`visibility`, client-written: public / friends / me).
+ *
+ * Fires on every post update, restamps included, so it reads nothing unless there is work: the
+ * choice changed, or the stamped fields disagree with it (a whole-profile restamp that read the
+ * post just before the change can write the old answer back after it).
+ */
+export const onPostVisibilityChanged = onDocumentUpdated('Posts/{postId}', async (event) => {
+  const b = event.data?.before.data() as any;
+  const a = event.data?.after.data() as any;
+  if (!a) return;
+  const vis = visibilityOf(a);
+  const changed = visibilityOf(b) !== vis;
+  const aud: unknown[] = Array.isArray(a.audienceUids) ? a.audienceUids : [];
+  const leaked =
+    (vis !== 'public' && a.public === true)
+    || (vis === 'me' && (aud.length !== 1 || a.profileAudienceUids !== undefined));
+  if (!changed && !leaked) return;
+  const author = String(a.author || '');
+  if (!author) return;
+  const ref = event.data!.after.ref;
+  try {
+    // The author may change it again while this runs: stamp from a fresh read, then check.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const snap = await ref.get();
+      if (!snap.exists) return;
+      const data = snap.data() as any;
+      const fields = postAudienceFields(data, author, await postAudienceFor(author));
+      await ref.update({
+        ...fields,
+        // commentCount: Search's "Most comments" sort skips a post without one.
+        ...(fields.public === true && typeof data?.commentCount !== 'number' ? { commentCount: await liveCommentCount(ref) } : {}),
+      });
+      const now = await ref.get();
+      if (!now.exists || visibilityOf(now.data()) === visibilityOf(data)) break;
+    }
+  } catch (err: any) {
+    if (err?.code === 5 || err?.code === 'not-found') return;
+    logger.error('onPostVisibilityChanged failed', { postId: event.params.postId, err });
   }
 });
 

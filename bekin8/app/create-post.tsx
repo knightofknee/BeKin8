@@ -1,4 +1,5 @@
 // app/create-post.tsx
+import { goTab } from '../lib/nav';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ComplaintPanel, ComplaintReview, ComplaintSwitchRow } from '../components/ucs/ComplaintMode';
 import { Celebration } from '../components/ucs/Rudy';
@@ -20,11 +21,13 @@ import {
   Keyboard,
   Animated,
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
+import { buildListUrl } from '../lib/outsideLinks';
+import ListViewModal, { type ViewableList } from '../components/ListViewModal';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { auth, db } from '../firebase.config';
-import { collection, addDoc, doc, onSnapshot, serverTimestamp, setDoc } from 'firebase/firestore';
+import { collection, addDoc, doc, getDoc, onSnapshot, serverTimestamp, setDoc } from 'firebase/firestore';
 import { getFunctions, httpsCallable } from 'firebase/functions';
 import BottomBar from '@/components/BottomBar';
 import { SCREEN_PAD } from '@/components/ui/layout';
@@ -49,6 +52,7 @@ const PACE_PAGES: IntroPage[] = [
 import { Ionicons } from '@expo/vector-icons';
 import { useTourTarget } from '../providers/TourProvider';
 import FloatField from '../components/FloatField';
+import { effectiveVisibility, loadVisibilityPref, saveVisibilityPref, visibilityOptions, type PostVisibility } from '../lib/postVisibility';
 
 // BottomBar's row is 64pt; its bottom padding (max(insets.bottom, 8)) is added at the call site.
 const BOTTOM_BAR_HEIGHT = 64;
@@ -60,6 +64,34 @@ const COMPLAINT_VIS_KEY = '@bekin_complaint_visibility';
 // ─── Screen ─────────────────────────────────────────────────────────────────
 export default function CreatePostScreen() {
   const router = useRouter();
+  // POSTING A LIST (the ... on one of my lists, "Post list"): the title starts as the list's
+  // title, and the link line is the list itself. The words are left for the author to write, or
+  // not: a list post may go out with none. It is its own post, so it neither reads nor
+  // overwrites the draft of an ordinary post in progress.
+  const listParams = useLocalSearchParams<{ listId?: string; listTitle?: string }>();
+  const listId = typeof listParams.listId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(listParams.listId) ? listParams.listId : null;
+  const listTitle = typeof listParams.listTitle === 'string' ? listParams.listTitle : '';
+  // The list itself, read fresh, for the preview behind the link row.
+  const [listData, setListData] = useState<ViewableList | null>(null);
+  const [listPreviewOpen, setListPreviewOpen] = useState(false);
+  // Opt-in (Brian, 2026-12-06): readers can suggest additions under the post and vote on them
+  // (components/ListSuggestions). Off by default.
+  const [takeSuggestions, setTakeSuggestions] = useState(false);
+  useEffect(() => {
+    const uid = auth.currentUser?.uid;
+    if (!listId || !uid) return;
+    let live = true;
+    getDoc(doc(db, 'Profiles', uid, 'lists', listId)).then((snap) => {
+      const d = snap.data() as any;
+      if (!live || !d) return;
+      setListData({
+        title: d.title || listTitle,
+        items: Array.isArray(d.items) ? d.items : [],
+        style: d.style === 'numbers' ? 'numbers' : 'bullets',
+      });
+    }).catch(() => {});
+    return () => { live = false; };
+  }, [listId]);
   const insets = useSafeAreaInsets();
   const { profile, profileLoaded } = useAuth();
   const { colors } = useTheme();
@@ -86,6 +118,19 @@ export default function CreatePostScreen() {
     availableDay: string;
   } | null>(null);
   const [checkingLimit, setCheckingLimit] = useState(true);
+  // The count is the only thing on this screen that says a bonus post went: it gives a small
+  // pulse when it changes.
+  const bonusPulse = useRef(new Animated.Value(1)).current;
+  const lastBonus = useRef<number | null>(null);
+  useEffect(() => {
+    if (lastBonus.current !== null && lastBonus.current !== bonusPosts) {
+      Animated.sequence([
+        Animated.timing(bonusPulse, { toValue: 1.35, duration: 140, useNativeDriver: true }),
+        Animated.spring(bonusPulse, { toValue: 1, friction: 4, useNativeDriver: true }),
+      ]).start();
+    }
+    lastBonus.current = bonusPosts;
+  }, [bonusPosts, bonusPulse]);
 
   // COMPLAINT MODE (components/ucs/ComplaintMode): the post is also recorded on the Universal
   // Complaint System, and its author picks how much of it friends see here.
@@ -95,6 +140,23 @@ export default function CreatePostScreen() {
   const [analysis, setAnalysis] = useState<Analysis | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [postingComplaint, setPostingComplaint] = useState(false);
+  // Who sees this post: only me, friends only, or (public profiles) public. One chooser for both
+  // kinds of post; lib/postVisibility remembers where it was left. Never picked = friends only.
+  const isPublicAuthor = profile?.publicProfile === true;
+  const [postVis, setPostVis] = useState<PostVisibility>('friends');
+  useEffect(() => {
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+    let live = true;
+    loadVisibilityPref(uid).then((v) => { if (live) setPostVis(v); });
+    return () => { live = false; };
+  }, []);
+  // A complaint has its own "nobody sees it" choice, so Only me is not offered there.
+  const visChoices = visibilityOptions(isPublicAuthor).filter((o) => !(complaintOn && o.key === 'me'));
+  const shownVis: PostVisibility = (() => {
+    const v = effectiveVisibility(postVis, isPublicAuthor);
+    return complaintOn && v === 'me' ? 'friends' : v;
+  })();
   const [celebrate, setCelebrate] = useState<{ detail: string; postId: string | null } | null>(null);
   // Their random complaint name, fetched the first time complaint mode is turned on.
   const [complaintName, setComplaintName] = useState<string | null>(null);
@@ -129,7 +191,7 @@ export default function CreatePostScreen() {
   // note it opened with is already on screen above the Post button.
 
   const functions = getFunctions();
-  const checkPostAllowed = httpsCallable<{ useBonus: boolean }, { allowed: boolean; reason?: string; availableDay?: string }>(
+  const checkPostAllowed = httpsCallable<{ useBonus: boolean; tzOffsetMin?: number }, { allowed: boolean; reason?: string; availableDay?: string; usedBonus?: boolean; bonusLeft?: number }>(
     functions,
     'checkPostAllowed'
   );
@@ -156,7 +218,8 @@ export default function CreatePostScreen() {
     (async () => {
       try {
         if ((await AsyncStorage.getItem(COMPLAINT_VIS_KEY)) === 'hidden') setVisibility('hidden');
-        const raw = await AsyncStorage.getItem(DRAFT_KEY);
+        const raw = listId ? null : await AsyncStorage.getItem(DRAFT_KEY);
+        if (listId) setTitle(listTitle.slice(0, 150));
         if (raw) {
           const d = JSON.parse(raw);
           if (d.title) setTitle(d.title);
@@ -171,7 +234,7 @@ export default function CreatePostScreen() {
   // ── Auto-save draft on every change ─────────────────────────────────────
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
-    if (!draftLoaded) return;                // don't save before we've loaded
+    if (!draftLoaded || listId) return;      // don't save before we've loaded; a list post is not the draft
     if (saveTimer.current) clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(() => {
       AsyncStorage.setItem(DRAFT_KEY, JSON.stringify({ title, link, content })).catch(() => {});
@@ -196,7 +259,7 @@ export default function CreatePostScreen() {
     let cancelled = false;
     (async () => {
       try {
-        const result = await checkPostAllowed({ useBonus: false });
+        const result = await checkPostAllowed({ useBonus: false, tzOffsetMin: new Date().getTimezoneOffset() });
         if (cancelled) return;
         const data = result.data;
         if (!data.allowed && data.reason === 'rate_limited') {
@@ -220,8 +283,12 @@ export default function CreatePostScreen() {
 
   // ── Field validation (shared) ─────────────────────────────────────────────
   const validateFields = (): boolean => {
-    if (!title.trim() || !content.trim()) {
-      Alert.alert('Missing fields', 'Title and content are required.');
+    if (!title.trim() || (!content.trim() && !listId)) {
+      Alert.alert('Missing fields', listId ? 'A title is required.' : 'Title and content are required.');
+      return false;
+    }
+    if (listId && !profile?.username) {
+      Alert.alert('One moment', 'Your profile is still loading. Try again in a second.');
       return false;
     }
     if (wordCount > 1000) {
@@ -232,7 +299,7 @@ export default function CreatePostScreen() {
       Alert.alert('Character limit exceeded', 'Max ~10,000 characters.');
       return false;
     }
-    const trimmedLink = link.trim();
+    const trimmedLink = listId ? '' : link.trim();
     if (trimmedLink && !PLAUSIBLE_URL.test(trimmedLink)) {
       Alert.alert('Invalid link', 'That doesn’t look like a URL. Try something like example.com or https://example.com.');
       return false;
@@ -241,7 +308,7 @@ export default function CreatePostScreen() {
   };
 
   // ── Write post to Firestore ───────────────────────────────────────────────
-  const writePost = async (extra: Record<string, unknown> = {}, quiet = false): Promise<string | null> => {
+  const writePost = async (extra: Record<string, unknown> = {}, quiet = false, bonusLeft?: number): Promise<string | null> => {
     const user = auth.currentUser;
     if (!user) {
       Alert.alert('Not signed in', 'Please sign in to create a post.');
@@ -253,7 +320,7 @@ export default function CreatePostScreen() {
     const tags = (trimmedContent.match(/#\w+/g) || []).map((t) => t.slice(0, 50));
     const ref = await addDoc(collection(db, 'Posts'), {
       title: title.trim(),
-      link: link.trim() || null,
+      link: listId && profile?.username ? buildListUrl(profile.username, listId) : link.trim() || null,
       content: trimmedContent,
       author: user.uid,
       authorName: profile?.username || null,
@@ -263,17 +330,22 @@ export default function CreatePostScreen() {
       timestamp: Date.now(),
       timestampServer: serverTimestamp(),
       tags,
+      // A complaint's reach is picked in complaint mode (friends' feeds, my profile only, nobody).
+      // It never goes public from here: the public switch is not shown for one.
+      visibility: complaintOn ? 'friends' : shownVis,
+      ...(listId && takeSuggestions ? { takeSuggestions: true } : {}),
       ...extra,
     });
-    await AsyncStorage.removeItem(DRAFT_KEY);
+    if (!listId) await AsyncStorage.removeItem(DRAFT_KEY);
     setTitle('');
     setLink('');
     setContent('');
     if (quiet) return ref.id;
+    // A bonus post is spent silently (Brian, 2026-12-05): no word about it here.
     Alert.alert('Posted!', 'Your post is live.');
     // Land on the feed scrolled to the just-created post. The feed reads scrollToPostId
     // and forces "show mine" on, so the user's own post isn't hidden by the default filter.
-    router.push({ pathname: '/feed', params: { scrollToPostId: ref.id } });
+    goTab({ pathname: '/feed', params: { scrollToPostId: ref.id } });
     return ref.id;
   };
 
@@ -313,7 +385,7 @@ export default function CreatePostScreen() {
       const limited = rateLimitInfo?.limited ?? false;
       if (visibility === 'feed' && !limited) {
         // Not limited: this check spends nothing, it only catches the daily cap before we record.
-        const ok = (await checkPostAllowed({ useBonus: false })).data;
+        const ok = (await checkPostAllowed({ useBonus: false, tzOffsetMin: new Date().getTimezoneOffset() })).data;
         if (!ok.allowed) {
           Alert.alert('No posts left right now', 'Go back and pick "My profile only" to post it without using one.');
           return;
@@ -334,7 +406,7 @@ export default function CreatePostScreen() {
         try {
           // A retry must not pay twice: the bonus post was already spent on the first attempt.
           const paid = filedRef.current?.spent === true;
-          const spend = visibility === 'feed' && limited && !paid ? (await checkPostAllowed({ useBonus: true })).data : { allowed: true };
+          const spend = visibility === 'feed' && limited && !paid ? (await checkPostAllowed({ useBonus: true, tzOffsetMin: new Date().getTimezoneOffset() })).data : { allowed: true };
           if (spend.allowed && filedRef.current) filedRef.current.spent = true;
           if (spend.allowed) {
             postId = await writePost(
@@ -400,6 +472,9 @@ export default function CreatePostScreen() {
   };
 
   // ── Normal submit ─────────────────────────────────────────────────────────
+  // ONE Post button (Brian, 2026-12-05). A post on a day in between spends a bonus post without
+  // asking: "second post isn't special just because it is using the first bonus point." The check
+  // spends one only when this post needs it, so it is always asked to.
   const handleSubmit = async () => {
     press();
     if (submitting) return;
@@ -407,52 +482,24 @@ export default function CreatePostScreen() {
     if (!validateFields()) return;
 
     setSubmitting(true);
+    let spent = false;
     try {
-      const result = await checkPostAllowed({ useBonus: false });
-      const data = result.data;
+      const data = (await checkPostAllowed({ useBonus: true, tzOffsetMin: new Date().getTimezoneOffset() })).data;
       if (!data.allowed) {
         if (data.reason === 'daily_cap') {
           Alert.alert('Daily limit reached', 'You can post up to 5 times per day.');
-        }
-        // rate_limited: UI already shows state, just return silently
-        return;
-      }
-      await writePost();
-    } catch (e: any) {
-      Alert.alert('Error', e?.message ?? 'Could not create post.');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  // ── Bonus submit ──────────────────────────────────────────────────────────
-  const handleBonusSubmit = async () => {
-    press();
-    if (submitting) return;
-    if (!auth.currentUser) { router.replace('/'); return; }
-    if (!validateFields()) return;
-
-    setSubmitting(true);
-    try {
-      const result = await checkPostAllowed({ useBonus: true });
-      const data = result.data;
-      if (!data.allowed) {
-        if (data.reason === 'no_bonus') {
-          Alert.alert('No bonus posts', 'You have no bonus posts remaining.');
-        } else if (data.reason === 'daily_cap') {
-          Alert.alert('Daily limit reached', 'You can post up to 5 times per day.');
-        } else if (data.reason === 'rate_limited') {
-          Alert.alert('Not available yet', 'Your next free post isn’t available yet.');
         } else {
-          Alert.alert('Could not post', 'Please try again in a moment.');
+          // Out of posts after all (the count on screen was stale): show the out-of-posts view.
+          setBonusPosts(0);
+          setRateLimitInfo({ limited: true, availableDay: data.availableDay ?? 'Soon' });
         }
         return;
       }
-      // The bonus is consumed server-side by the check above. If the write now fails,
-      // do NOT fall through silently, tell the user their draft was kept so they can retry.
-      await writePost();
+      spent = data.usedBonus === true;
+      await writePost({}, false, spent ? data.bonusLeft : undefined);
     } catch (e: any) {
-      Alert.alert('Post not saved', (e?.message ?? 'Could not create post.') + ' Your draft is still here, please try again.');
+      // A bonus post already spent stays spent: say the draft was kept so they can retry.
+      Alert.alert(spent ? 'Post not saved' : 'Error', (e?.message ?? 'Could not create post.') + (spent ? ' Your draft is still here, please try again.' : ''));
     } finally {
       setSubmitting(false);
     }
@@ -469,6 +516,9 @@ export default function CreatePostScreen() {
 
   const isLimited = rateLimitInfo?.limited ?? false;
   const availableDay = rateLimitInfo?.availableDay ?? '';
+  // OUT OF POSTS: no free post today and no bonus post banked. The only state where the limit
+  // gets in the way, so it is the one place it is explained in full.
+  const outOfPosts = isLimited && bonusPosts <= 0;
   // Clear the REAL BottomBar height (64 + its inset-aware padding) plus a visible gap, so the
   // Post button never sits flush against the tab bar.
   // A real gap under the last control: the page fits by SHRINKING the flexible content box,
@@ -477,7 +527,37 @@ export default function CreatePostScreen() {
 
   // Two kinds of post: something nice, or a complaint. A complaint gets the Universal Complaint
   // System's help (Rudy) and its own choices about who sees it. Placed in the form below.
-  const complaintSwitch = <ComplaintSwitchRow on={complaintOn} onChange={setComplaintOn} innerRef={complaintTarget} />;
+  // Nothing to choose for a complaint nobody on BeKin sees.
+  const publicChoice = visChoices.length > 1 && !(complaintOn && visibility === 'hidden') ? (
+    // Named choices side by side, the chosen one filled in. (It was an on/off switch whose
+    // label changed, which read as "Friends only: off".)
+    <View style={[styles.publicRow, { borderColor: colors.border, backgroundColor: colors.inputBg }]} accessibilityRole="radiogroup" accessibilityLabel="Who sees this post">
+      {visChoices.map((o) => {
+        const on = shownVis === o.key;
+        return (
+          <Pressable
+            key={o.key}
+            onPress={() => {
+              tap();
+              setPostVis(o.key);
+              // Kept the moment it is picked, like the draft's words: leaving and coming back,
+              // or the next post, starts on the same choice.
+              const uid = auth.currentUser?.uid;
+              if (uid) saveVisibilityPref(uid, o.key);
+            }}
+            style={[styles.publicChoice, on && { backgroundColor: colors.primary }]}
+            accessibilityRole="radio"
+            accessibilityState={{ selected: on }}
+          >
+            <Ionicons name={o.icon} size={16} color={on ? '#fff' : colors.subtle} />
+            <Text style={[styles.publicLabel, { color: on ? '#fff' : colors.subtle }]} numberOfLines={1}>{o.label}</Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  ) : null;
+
+  const complaintSwitch = listId ? null : <ComplaintSwitchRow on={complaintOn} onChange={setComplaintOn} innerRef={complaintTarget} />;
 
   return (
     <>
@@ -486,9 +566,10 @@ export default function CreatePostScreen() {
           // iOS keyboard handling moved to the ScrollView's automaticallyAdjustKeyboardInsets:
           // unlike KAV padding, it also keeps the CARET visible as a multiline field grows past
           // the keyboard line (typing low in a long post used to disappear under the keyboard).
-          // Both at once would double-compensate, so the KAV is inert on iOS now.
+          // Both at once would double-compensate, so the KAV is inert on iOS now. Android is
+          // edge-to-edge (the window no longer resizes for the keyboard), so it pads there.
           style={{ flex: 1 }}
-          behavior={undefined}
+          behavior={Platform.OS === 'android' ? 'padding' : undefined}
         >
           <ScrollView
             keyboardShouldPersistTaps="handled"
@@ -497,6 +578,17 @@ export default function CreatePostScreen() {
           >
             {/* Header */}
             <View style={styles.headerRow}>
+              {/* Back to wherever New Post was opened from (the feed, scrolled where it was; or the
+                  profile, for a list). A normal post's draft is kept. */}
+              <Pressable
+                onPress={() => { tap(); if (router.canGoBack()) router.back(); else goTab('/feed'); }}
+                hitSlop={8}
+                style={styles.headerBack}
+                accessibilityRole="button"
+                accessibilityLabel="Back"
+              >
+                <Ionicons name="chevron-back" size={28} color={colors.primary} />
+              </Pressable>
               <Text style={[styles.h1, { color: colors.text }]}>New Post</Text>
               <TutorialButton onPress={startPostTour} style={styles.headerHelp} />
             </View>
@@ -511,7 +603,24 @@ export default function CreatePostScreen() {
                 themeColors={{ primary: colors.primary, subtle: colors.subtle, text: colors.text, border: colors.border, inputBg: colors.inputBg }}
               />
 
-              <FloatField
+{listId ? (
+                // The link line of a list post: the list it opens. Not editable, it is the point. A tap
+                // shows the real list, so they know the right one is going out.
+                <Pressable
+                  onPress={() => { tap(); setListPreviewOpen(true); }}
+                  disabled={!listData}
+                  style={({ pressed }) => [styles.listLink, { borderColor: colors.border, backgroundColor: colors.inputBg }, pressed && { opacity: 0.8 }]}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Preview your list: ${listTitle}`}
+                >
+                  <Ionicons name="list" size={18} color={colors.primary} />
+                  <Text style={[styles.listLinkTxt, { color: colors.text }]} numberOfLines={1}>
+                    Opens your list: {listTitle}
+                  </Text>
+                  <Ionicons name="chevron-forward" size={16} color={colors.subtle} />
+                </Pressable>
+              ) : (
+                            <FloatField
                 label="Link  (optional)"
                 value={link}
                 onChangeText={setLink}
@@ -521,9 +630,10 @@ export default function CreatePostScreen() {
                 maxLength={500}
                 themeColors={{ primary: colors.primary, subtle: colors.subtle, text: colors.text, border: colors.border, inputBg: colors.inputBg }}
               />
+              )}
 
               <FloatField
-                label="Content"
+                label={listId ? "Content  (optional)" : "Content"}
                 value={content}
                 onChangeText={setContent}
                 multiline
@@ -563,7 +673,7 @@ export default function CreatePostScreen() {
                   accessibilityRole="button"
                   accessibilityLabel={`${bonusPosts} ${bonusPosts === 1 ? 'bonus post' : 'bonus posts'}. How posting works`}
                 >
-                  <Text style={[styles.bonusCount, { color: colors.primary }]}>{bonusPosts}</Text>
+                  <Animated.Text style={[styles.bonusCount, { color: colors.primary, transform: [{ scale: bonusPulse }] }]}>{bonusPosts}</Animated.Text>
                   <Text style={[styles.bonusLabel, { color: colors.text }]}>
                     {bonusPosts === 1 ? 'bonus post' : 'bonus posts'}
                   </Text>
@@ -600,51 +710,60 @@ export default function CreatePostScreen() {
                 </>
               ) : null}
 
-              {/* Primary action: full-width, centered, nothing riding beside it. */}
-              {complaintOn ? null : <Pressable
-                onPress={handleSubmit}
-                disabled={submitting || isLimited || checkingLimit}
-                style={({ pressed }) => [
-                  styles.submitBtn,
-                  { backgroundColor: colors.primary, shadowColor: colors.primary },
-                  (submitting || isLimited || checkingLimit) && [styles.submitBtnDisabled, { backgroundColor: colors.border }],
-                  pressed && !isLimited && !checkingLimit && { opacity: 0.88 },
-                ]}
-              >
-                {submitting || checkingLimit
-                  ? <ActivityIndicator color="#fff" />
-                  : <Text style={styles.submitTxt}>Post</Text>
-                }
-              </Pressable>}
-
-              {/* Available day message when rate-limited */}
-              {isLimited && !complaintOn && (
-                <Text style={[styles.availableText, { color: colors.subtle }]}>
-                  Next free post available: {availableDay}
-                </Text>
-              )}
-
-              {/* Bonus post button, shown when rate-limited */}
-              {isLimited && !complaintOn && (
-                <Pressable
-                  onPress={handleBonusSubmit}
-                  disabled={submitting || bonusPosts <= 0}
-                  style={({ pressed }) => [
-                    styles.bonusBtn,
-                    { borderColor: colors.primary },
-                    (submitting || bonusPosts <= 0) && { borderColor: colors.border },
-                    pressed && bonusPosts > 0 && { opacity: 0.88 },
-                  ]}
-                >
-                  {submitting
-                    ? <ActivityIndicator color={colors.primary} />
-                    : (
-                      <Text style={[styles.bonusBtnTxt, { color: colors.primary }, bonusPosts <= 0 && { color: colors.subtle }]}>
-                        Use Bonus Post
-                      </Text>
-                    )
-                  }
-                </Pressable>
+              {complaintOn ? null : outOfPosts ? (
+                // Instead of the privacy choice and the Post button: when the next post is, big,
+                // and how the limit works.
+                <View style={[styles.outBox, { borderColor: colors.border, backgroundColor: colors.inputBg }]}>
+                  <Text style={[styles.outKicker, { color: colors.subtle }]}>You're out of posts</Text>
+                  <Text style={[styles.outWhen, { color: colors.text }]}>
+                    You get another post {availableDay === 'Tomorrow' ? 'tomorrow' : availableDay}
+                  </Text>
+                  <Text style={[styles.outBody, { color: colors.text }]}>You get 1 post every other day.</Text>
+                  <Text style={[styles.outBody, { color: colors.text }]}>
+                    A post on a day in between uses a bonus post. You have 0.
+                  </Text>
+                  <Text style={[styles.outBody, { color: colors.text }]}>
+                    Every 2 days you go without posting banks a bonus post, up to 3.
+                  </Text>
+                  {listId ? null : <Text style={[styles.outBody, { color: colors.subtle, marginBottom: 0 }]}>Your draft is saved until you next post.</Text>}
+                </View>
+              ) : (
+                <>
+                  {listId ? (
+                    <View style={[styles.suggestRow, { borderColor: takeSuggestions ? colors.primary : colors.border, backgroundColor: colors.inputBg }]}>
+                      <View style={{ flex: 1 }}>
+                        <Text style={[styles.suggestTitle, { color: colors.text }]}>Take suggestions</Text>
+                        <Text style={[styles.suggestSub, { color: colors.subtle }]}>
+                          People who see the post can suggest additions and vote on them. You add the ones you like.
+                        </Text>
+                      </View>
+                      <Switch
+                        value={takeSuggestions}
+                        onValueChange={(v) => { tap(); setTakeSuggestions(v); }}
+                        trackColor={{ false: colors.border, true: colors.primary }}
+                        thumbColor="#fff"
+                        accessibilityLabel="Take suggestions"
+                      />
+                    </View>
+                  ) : null}
+                  {publicChoice}
+                  {/* Primary action: full-width, centered, nothing riding beside it. */}
+                  <Pressable
+                    onPress={handleSubmit}
+                    disabled={submitting || checkingLimit}
+                    style={({ pressed }) => [
+                      styles.submitBtn,
+                      { backgroundColor: colors.primary, shadowColor: colors.primary },
+                      (submitting || checkingLimit) && [styles.submitBtnDisabled, { backgroundColor: colors.border }],
+                      pressed && !checkingLimit && { opacity: 0.88 },
+                    ]}
+                  >
+                    {submitting || checkingLimit
+                      ? <ActivityIndicator color="#fff" />
+                      : <Text style={styles.submitTxt}>Post</Text>
+                    }
+                  </Pressable>
+                </>
               )}
 
               {/* Complaint switch. OFF: sits LAST, under Post, so someone posting normally sees
@@ -655,6 +774,7 @@ export default function CreatePostScreen() {
           </ScrollView>
 
         </KeyboardAvoidingView>
+        <ListViewModal list={listPreviewOpen ? listData : null} onClose={() => setListPreviewOpen(false)} />
         <IntroCard visible={introOpen} pages={FEED_PAGES} onClose={() => setIntroOpen(false)} />
         <IntroCard visible={paceOpen} pages={PACE_PAGES} onClose={() => setPaceOpen(false)} />
 
@@ -676,8 +796,8 @@ export default function CreatePostScreen() {
           onDone={() => {
             const id = celebrate?.postId ?? null;
             setCelebrate(null);
-            if (id) router.push({ pathname: '/feed', params: { scrollToPostId: id } });
-            else router.push('/feed');
+            if (id) goTab({ pathname: '/feed', params: { scrollToPostId: id } });
+            else goTab('/feed');
           }}
         />
 
@@ -685,7 +805,8 @@ export default function CreatePostScreen() {
           <Pressable
             onPress={() => { tap(); Keyboard.dismiss(); }}
             hitSlop={12}
-            style={[styles.kbDismissBtn, { bottom: (Platform.OS === 'ios' ? kbHeight : 0) + 12 }]}
+            // Android's reported keyboard height leaves out the nav bar strip it also covers.
+            style={[styles.kbDismissBtn, { bottom: kbHeight + (Platform.OS === 'android' ? insets.bottom : 0) + 12 }]}
             accessibilityRole="button"
             accessibilityLabel="Dismiss keyboard"
           >
@@ -705,6 +826,7 @@ const styles = StyleSheet.create({
   h1:          { fontSize: 24, fontWeight: '700', marginBottom: 2, textAlign: 'center' },
   headerRow:   { position: 'relative', alignItems: 'center', justifyContent: 'center' },
   headerHelp:  { position: 'absolute', right: 0, top: 2 },
+  headerBack:  { position: 'absolute', left: -6, top: -4, width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
   rateNote:    { fontSize: 13, marginBottom: 12, textAlign: 'center' },
 
   form:        { gap: 12 },
@@ -714,6 +836,11 @@ const styles = StyleSheet.create({
   counterRow:      { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   counterText:     { fontSize: 12, fontWeight: '500' },
   counterExceeded: { fontSize: 12, fontWeight: '600' },
+
+  // ── who sees this post ──
+  publicRow: { flexDirection: 'row', gap: 4, borderWidth: 1, borderRadius: 14, padding: 4 },
+  publicChoice: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5, borderRadius: 10, paddingVertical: 9 },
+  publicLabel: { fontSize: 14, fontWeight: '600' },
 
   // ── submit ──
   submitBtn: {
@@ -737,6 +864,11 @@ const styles = StyleSheet.create({
     letterSpacing: 0.3,
   },
 
+  suggestRow: { flexDirection: 'row', alignItems: 'center', gap: 10, borderWidth: 1, borderRadius: 12, padding: 12, marginBottom: 12 },
+  suggestTitle: { fontSize: 16, fontWeight: '700' },
+  suggestSub: { fontSize: 13, lineHeight: 18, marginTop: 2 },
+  listLink: { flexDirection: 'row', alignItems: 'center', gap: 8, borderWidth: 1, borderRadius: 12, paddingHorizontal: 14, height: 52 },
+  listLinkTxt: { flex: 1, fontSize: 15 },
   // ── bonus pill (always visible, in the metadata row; also the post-tour's spotlight target) ──
   bonusPill: {
     flexDirection: 'row',
@@ -757,23 +889,11 @@ const styles = StyleSheet.create({
   },
 
   // ── available day message ──
-  availableText: {
-    fontSize: 13,
-    textAlign: 'center',
-    marginTop: -4,
-  },
-
-  // ── bonus post button ──
-  bonusBtn: {
-    borderWidth: 1.5,
-    borderRadius: 14,
-    paddingVertical: 13,
-    alignItems: 'center',
-  },
-  bonusBtnTxt: {
-    fontSize: 16,
-    fontWeight: '600',
-  },
+  // ── out of posts ──
+  outBox: { borderWidth: 1, borderRadius: 14, padding: 18 },
+  outKicker: { fontSize: 13, fontWeight: '700', letterSpacing: 0.4, textTransform: 'uppercase', marginBottom: 8 },
+  outWhen: { fontSize: 24, lineHeight: 30, fontWeight: '800', marginBottom: 14 },
+  outBody: { fontSize: 15, lineHeight: 22, marginBottom: 8 },
 
   kbDismissBtn: { position: 'absolute', right: 16, zIndex: 10 },
 });

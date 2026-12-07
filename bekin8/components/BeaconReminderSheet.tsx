@@ -70,6 +70,10 @@ export default function BeaconReminderSheet({ visible, onClose, beaconId, isOwne
     const m = /^(\d{2}):(\d{2})$/.exec(timeHHmm || "");
     if (!dayMs || !m) return 0;
     const d = new Date(dayMs);
+    // dayMs is the OWNER's midnight. In another time zone it is not a midnight here, and setting
+    // the clock on it lands on the wrong day: count forward from the owner's midnight instead, so
+    // the reminder fires at the real moment (shown in this phone's own time).
+    if (d.getHours() !== 0 || d.getMinutes() !== 0) return dayMs + (Number(m[1]) * 60 + Number(m[2])) * 60_000;
     d.setHours(Number(m[1]), Number(m[2]), 0, 0);
     return d.getTime();
   }, [dayMs, timeHHmm]);
@@ -152,11 +156,17 @@ export default function BeaconReminderSheet({ visible, onClose, beaconId, isOwne
       setBusy(false);
     }
   };
+  // Remove: gone at once, no Undo (Brian, 2026-12-06): setting another is one tap away, so
+  // nothing is lost.
   const clearReminder = async () => {
     const uid = auth.currentUser?.uid;
-    if (!uid || busy) return;
+    if (!uid || busy || !current) return;
     tap();
-    try { await deleteDoc(doc(db, "BeaconReminders", `${beaconId}_${uid}`)); } catch {}
+    try {
+      await deleteDoc(doc(db, "BeaconReminders", `${beaconId}_${uid}`));
+    } catch {
+      Alert.alert("Couldn't remove it", "Check your connection and try again.");
+    }
   };
 
   // ---- owner's follow-up ----
@@ -195,8 +205,8 @@ export default function BeaconReminderSheet({ visible, onClose, beaconId, isOwne
   const chip = (on: boolean) => [st.chip, { backgroundColor: on ? colors.primary : colors.inputBg, borderColor: on ? colors.primary : colors.border }];
 
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose} statusBarTranslucent navigationBarTranslucent>
+      <KeyboardAvoidingView style={{ flex: 1 }} behavior="padding">
         <Pressable style={st.backdrop} onPress={onClose} accessibilityLabel="Close" />
         <View style={[st.sheet, { backgroundColor: colors.card, paddingBottom: Math.max(insets.bottom, 12) + 8 }]}>
           <View style={st.headerRow}>
@@ -291,7 +301,9 @@ export default function BeaconReminderSheet({ visible, onClose, beaconId, isOwne
               </Pressable>
             ) : null}
 
-            {isOwner ? (
+            {/* Hidden once it is known there is nobody to follow up with: an explainer with no
+                action under it is a dead end. */}
+            {isOwner && (nudgeErr || !nudge || (nudge.told && nudge.names.length > 0)) ? (
               <View style={[st.nudge, { borderTopColor: colors.border }]}>
                 <Text style={[st.title, { color: colors.text }]}>Follow up</Text>
                 <Text style={[st.sub, { color: colors.subtle }]}>

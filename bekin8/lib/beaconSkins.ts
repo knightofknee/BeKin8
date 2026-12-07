@@ -74,6 +74,8 @@ export type BeaconSkin = {
     tip?: number; tongues?: number; tcount?: number; licks?: number; embers?: number; bloom?: number; lean?: number; wind?: number;
     /** root = wood-fire root and unequal tongues (0/1); grow = how slowly each part comes up on ignition. */
     root?: number; grow?: number;
+    /** flair = the top of the flame curls over (0..1); the body and its crackle are untouched. */
+    flair?: number;
   };
   /** Flame gradient stops [bottom (hot), top (cool)]. Skia fire reads core[0]/mid[0]/outer[1]. */
   outer: [string, string];
@@ -291,7 +293,7 @@ const BEACONS: BeaconSkin = {
   // the crib between the side logs; root = hot pockets instead of a white slab, unequal tongues
   // that trade places, fine sparks; grow = each part of the wood comes up slowly once the fire
   // reaches it; wind works on it.
-  flameShape: { width: 0.31, turb: 0.85, speed: 2.0, tip: 0.2, tongues: 0.6, tcount: 3, licks: 0.24, embers: 3, bloom: 0.6, lean: 0.04, wind: 1, root: 1, grow: 0.9 },
+  flameShape: { width: 0.31, turb: 0.85, speed: 2.0, tip: 0.2, tongues: 0.6, tcount: 3, licks: 0.24, embers: 3, bloom: 0.6, lean: 0.04, wind: 1, root: 1, grow: 0.9, flair: 1 },
   // Amber and gold, cream only in the hottest pockets (was near-white through the whole lower half).
   outer: ['#FFC56B', '#F28732'],
   mid: ['#FFBE59', '#FFB347'],

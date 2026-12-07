@@ -9,7 +9,7 @@
 //
 // Text friends live on this device only (AsyncStorage). BeKin's servers never see the address
 // book or anyone's phone number.
-import { Platform, Share } from "react-native";
+import { Platform, Share, Alert } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import { INVITE_WEB_BASE, prefetchMyInviteCode } from "./inviteLink";
@@ -222,6 +222,8 @@ export async function shareBeaconLink(text: string): Promise<boolean> {
       }
       const Clipboard = await import("expo-clipboard");
       await Clipboard.setStringAsync(text);
+      // No share sheet in this browser: say what happened, or the sheet just closes on a tap.
+      Alert.alert("Copied", "Paste it into a text or a chat.");
       return true;
     }
     const res = await Share.share({ message: text });

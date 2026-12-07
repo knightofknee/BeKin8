@@ -8,6 +8,7 @@ import {
   FlatList,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -16,6 +17,8 @@ import {
   NativeSyntheticEvent,
   NativeScrollEvent,
   Keyboard,
+  Animated,
+  Easing,
   KeyboardAvoidingView,
 } from 'react-native';
 import { auth, db } from '../firebase.config';
@@ -30,23 +33,30 @@ import {
   orderBy,
   query,
   serverTimestamp,
-  updateDoc,
 } from 'firebase/firestore';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../providers/ThemeProvider';
 import { useOnline } from '../providers/NetworkProvider';
 import { tap, press, warning } from '../utils/haptics';
+import UndoRow from './UndoRow';
+import { quoteOf, schedulePending, undoPending, usePendingUndo, useUndoOwner } from '../lib/pendingUndo';
 import LinkifiedText from './LinkifiedText';
+import LinkPreview from './LinkPreview';
+import PostList from './PostList';
+import { commentLabel, longWhen } from '../lib/postFormat';
+import { commentsOnFor } from '../lib/postCommentsSwitch';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 
 type Post = {
   id: string;
   authorUid: string;
   authorUsername: string;
+  title?: string;
   content: string;
   createdAt: Date;
   url?: string;
   commentsEnabled?: boolean;
+  takeSuggestions?: boolean;
 };
 
 type Comment = {
@@ -61,6 +71,12 @@ type Comment = {
 type Props = {
   post: Post;
   onClose: () => void;
+  /** What the screen opens on: the post by itself, with a button to its comments (a tap on the
+   *  post, the default), or straight on the comments (a tap on its comment count). A
+   *  targetCommentId always opens the comments. */
+  openOn?: 'post' | 'comments';
+  /** Opens the author's profile from the header. Left out where there is no profile to open. */
+  onOpenProfile?: () => void;
   targetCommentId?: string;
 };
 
@@ -189,8 +205,10 @@ const CommentComposer = React.memo(function CommentComposer({
   );
 });
 
-export default function PostComments({ post, onClose, targetCommentId }: Props) {
+export default function PostComments({ post, onClose, targetCommentId, onOpenProfile, openOn = 'post' }: Props) {
   const { colors: tc } = useTheme();
+  const undoOwner = useUndoOwner();
+  const pendingUndo = usePendingUndo();
   const online = useOnline();
   const insets = useSafeAreaInsets();
   const me = auth.currentUser;
@@ -209,6 +227,31 @@ export default function PostComments({ post, onClose, targetCommentId }: Props) 
   const [postAuthorName, setPostAuthorName] = useState<string>(post.authorUsername);
   const [postAuthorColor, setPostAuthorColor] = useState<string>('#2F6FED');
   const [authorCommentsEnabled, setAuthorCommentsEnabled] = useState<boolean | null>(null);
+  // Whether I may comment at all: the author, or someone in the post's audience (the same test the
+  // comment rule makes). A public post opened from Search can be read by people who can't comment;
+  // they get a line saying so instead of a box that refuses them after they type. Unknown (null):
+  // no composer yet, so it never appears and then vanishes.
+  const [canComment, setCanComment] = useState<boolean | null>(null);
+  useEffect(() => {
+    const uid = me?.uid;
+    if (!uid) { setCanComment(false); return; }
+    if (post.authorUid && post.authorUid === uid) { setCanComment(true); return; }
+    let alive = true;
+    getDoc(doc(db, 'Posts', post.id))
+      .then((snap) => {
+        if (!alive) return;
+        const d = snap.data() as any;
+        const inList = (k: string) => Array.isArray(d?.[k]) && d[k].includes(uid);
+        if (!d) { setCanComment(false); return; }
+        if (d.author === uid || inList('audienceUids') || inList('profileAudienceUids')) { setCanComment(true); return; }
+        // Followers are in no audience list: on a public post the comment rule lets them in by
+        // their Follows doc (followsPublicAuthor in firestore.rules), so check the same thing.
+        if (d.public !== true || !d.author) { setCanComment(false); return; }
+        return getDoc(doc(db, 'Follows', `${uid}_${d.author}`)).then((f) => { if (alive) setCanComment(f.exists()); });
+      })
+      .catch(() => { if (alive) setCanComment(true); }); // unknown: let the write decide
+    return () => { alive = false; };
+  }, [post.id, post.authorUid, me?.uid]);
   const [blockedUids, setBlockedUids] = useState<Set<string>>(new Set());
 
   // ── viewer's block list, so blocked users' comments stay hidden here too ─────
@@ -231,7 +274,11 @@ export default function PostComments({ post, onClose, targetCommentId }: Props) 
       setAuthorCommentsEnabled(true);
       return () => { alive = false; };
     }
-    resolveMyName(post.authorUid).then((n) => { if (alive) setPostAuthorName(n); }).catch(() => {});
+    // resolveMyName falls back to "Me" when the profile can't be read; for someone else's post
+    // keep the name the post already carries instead.
+    resolveMyName(post.authorUid).then((n) => {
+      if (alive && (n !== 'Me' || post.authorUid === auth.currentUser?.uid)) setPostAuthorName(n);
+    }).catch(() => {});
     // Fetch the post author's global comments setting + profile color from their Profile
     getDoc(doc(db, 'Profiles', post.authorUid)).then((snap) => {
       if (!alive) return;
@@ -249,8 +296,39 @@ export default function PostComments({ post, onClose, targetCommentId }: Props) 
   }, [post.authorUid]);
 
   const listRef = useRef<FlatList<Comment>>(null);
+  const postScrollRef = useRef<ScrollView>(null);
   const composerFocusedRef = useRef(false);
   const didInitialScrollRef = useRef(false);
+  // 'post' shows only the post; its Comments button (or a comment to jump to) switches to the thread.
+  const [view, setView] = useState<'post' | 'comments'>(targetCommentId ? 'comments' : openOn);
+  useEffect(() => { if (targetCommentId) setView('comments'); }, [targetCommentId]);
+  // Post <-> thread is one card changing shape, not two screens: the card grows from the centered
+  // post up to the full thread while the post folds to its first lines under the header and the
+  // thread fades in below it. `fold` runs 0 (the post alone) to 1 (the thread). At rest the card is
+  // laid out naturally; only while `morph` is on are its top and height driven from what was
+  // measured at rest.
+  const fold = useRef(new Animated.Value(targetCommentId || openOn === 'comments' ? 1 : 0)).current;
+  const [morph, setMorph] = useState(false);
+  const [restKey, setRestKey] = useState(0);
+  const geo = useRef({ outerH: 0, cardY: 0, cardH: 0, postH: 0, foldH: 0 });
+  const switchView = useCallback((next: 'post' | 'comments') => {
+    Keyboard.dismiss();
+    const to = next === 'comments' ? 1 : 0;
+    const g = geo.current;
+    if (!g.outerH || !g.cardH || !g.postH || !g.foldH) { fold.setValue(to); setView(next); return; }
+    setMorph(true);
+    setView(next);
+    Animated.timing(fold, { toValue: to, duration: 360, easing: Easing.inOut(Easing.cubic), useNativeDriver: false })
+      .start(() => {
+        setMorph(false);
+        // A fresh card at rest: on the new architecture the height/marginTop the morph animated
+        // onto the view stay applied after the style drops them, which left the card fixed-height
+        // so the keyboard covered the composer (seen on Android 2026-12-04). Remounting clears it.
+        setRestKey((k) => k + 1);
+        if (next === 'comments') setTimeout(() => listRef.current?.scrollToEnd({ animated: false }), 50);
+      });
+  }, [fold]);
+  useEffect(() => { if (targetCommentId) fold.setValue(1); }, [targetCommentId, fold]);
   const pendingScrollRef = useRef(false);
   const lastScrolledTargetRef = useRef<string | undefined>(undefined);
 
@@ -300,7 +378,7 @@ export default function PostComments({ post, onClose, targetCommentId }: Props) 
   // Initial scroll on load (to targetCommentId or end), and re-scroll if a follow-up
   // notification changes targetCommentId while the modal is already open.
   useEffect(() => {
-    if (visibleComments.length === 0) return;
+    if (view !== 'comments' || visibleComments.length === 0) return;
 
     if (!didInitialScrollRef.current) {
       const targetIdx = targetCommentId
@@ -335,7 +413,7 @@ export default function PostComments({ post, onClose, targetCommentId }: Props) 
         pendingScrollRef.current = false;
       });
     }
-  }, [visibleComments, targetCommentId]);
+  }, [visibleComments, targetCommentId, view]);
 
   const onContentSizeChange = (_w: number, h: number) => {
     setContentHeight(h);
@@ -412,25 +490,23 @@ export default function PostComments({ post, onClose, targetCommentId }: Props) 
 
   const doDelete = (comment: Comment) => {
     setMenuFor(null);
-    Alert.alert('Delete comment?', 'Are you sure you want to delete this comment?', [
+    // Asks, then the comment turns into an Undo row and is only deleted when this closes
+    // (lib/pendingUndo; Brian 2026-12-06: deletes of my own writing confirm AND undo).
+    Alert.alert('Delete comment?', undefined, [
       { text: 'Cancel', style: 'cancel' },
       {
         text: 'Delete', style: 'destructive',
-        onPress: async () => {
+        onPress: () => {
           warning();
-          try {
-            await deleteDoc(doc(db, 'Posts', post.id, 'comments', comment.id));
-          } catch (e: any) {
-            if (e?.code === 'permission-denied') {
-              try {
-                await updateDoc(doc(db, 'Posts', post.id, 'comments', comment.id), {
-                  deleted: true, text: '[deleted]',
-                });
-                return;
-              } catch {}
-            }
-            Alert.alert('Delete failed', 'Please try again.');
-          }
+          const postId = post.id;
+          schedulePending(`comment:${postId}/${comment.id}`, {
+            label: `Deleted ${quoteOf(comment.text, 'comment')}`,
+            owner: undoOwner,
+            failTitle: 'Delete failed',
+            commit: async () => {
+              await deleteDoc(doc(db, 'Posts', postId, 'comments', comment.id));
+            },
+          });
         },
       },
     ]);
@@ -440,8 +516,9 @@ export default function PostComments({ post, onClose, targetCommentId }: Props) 
     if (!me || comment.deleted) return;
     const isMine = comment.authorUid === me.uid;
     if (Platform.OS === 'ios' && ActionSheetIOS) {
-      const options = ['Cancel', 'Report'];
-      const actions: (() => void)[] = [() => {}, () => doReport(comment)];
+      // Never "Report" on my own comment: Delete is the only thing to do with it.
+      const options = isMine ? ['Cancel'] : ['Cancel', 'Report'];
+      const actions: (() => void)[] = isMine ? [() => {}] : [() => {}, () => doReport(comment)];
       let destructiveButtonIndex: number | undefined;
       if (isMine) {
         options.push('Delete comment');
@@ -465,59 +542,16 @@ export default function PostComments({ post, onClose, targetCommentId }: Props) 
 
   // Comments are on only if: per-post flag is enabled AND author's global setting allows comments
   // authorCommentsEnabled=null means still loading, show composer optimistically if per-post is enabled
-  const commentsOn = post.commentsEnabled !== false && (authorCommentsEnabled === null || authorCommentsEnabled === true);
+  const commentsOn = commentsOnFor(post.commentsEnabled, authorCommentsEnabled ?? true);
 
-  return (
-    <>
-      {/* Full-screen backdrop, tap outside card to close */}
-      <Pressable style={[StyleSheet.absoluteFill, styles.backdrop, { backgroundColor: tc.backdrop }]} onPress={onClose} />
-
-      {/* Near-fullscreen card (beacon-chat parity: comments deserve the whole screen, not a 480px
-          box). The KeyboardAvoidingView shrinks it from the bottom when the composer is focused,
-          so the header stays pinned at the top and the composer sits above the keyboard; the
-          card's bottom margin collapses while typing so the composer lands flush on the keyboard. */}
-      <KeyboardAvoidingView
-        style={[styles.cardOuter, { paddingTop: insets.top + 8 }]}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-        pointerEvents="box-none"
-      >
-        <View
-          style={[
-            styles.card,
-            { backgroundColor: tc.card, borderColor: tc.border, marginBottom: kbVisible ? 0 : insets.bottom + 8 },
-          ]}
-        >
-        {/* Header */}
-        <View style={[styles.header, { borderBottomColor: tc.border, backgroundColor: tc.headerBg }]}>
-          <View style={styles.headerLeft}>
-            <View style={[styles.avatar, { backgroundColor: postAuthorColor }]}>
-              <Text style={styles.avatarTxt}>{(postAuthorName?.[0] || 'F').toUpperCase()}</Text>
-            </View>
-            <View>
-              <Text style={[styles.headerAuthor, { color: tc.text }]} numberOfLines={1}>{postAuthorName}</Text>
-            </View>
-          </View>
-          <Pressable
-            hitSlop={12}
-            onPress={() => { tap(); onClose(); }}
-            style={styles.closeBtn}
-            accessibilityRole="button"
-            accessibilityLabel="Close comments"
-          >
-            <Text style={[styles.closeIcon, { color: tc.subtle }]}>✕</Text>
-          </Pressable>
-        </View>
-
-        {/* Comment thread, hidden entirely when comments are off */}
-        {commentsOn ? (
+  // commentsOn / thread pieces, defined once and placed in the card below.
+  const thread = commentsOn ? (
           <>
             <View
               style={styles.listArea}
               onLayout={(e) => setListHeight(e.nativeEvent.layout.height)}
             >
-              {loading ? (
-                <View style={styles.loading}><ActivityIndicator /></View>
-              ) : (
+              {(
                 <>
                   {showScrollTop && (
                     <Pressable
@@ -528,16 +562,18 @@ export default function PostComments({ post, onClose, targetCommentId }: Props) 
                       <Text style={styles.scrollTopIcon}>↑</Text>
                     </Pressable>
                   )}
-                  {visibleComments.length === 0 && (
-                    <View style={styles.emptyWrap}>
-                      <Text style={[styles.emptyText, { color: tc.subtle }]}>
-                        {online ? "No comments yet. Be the first!" : "Can't load comments. No internet connection."}
-                      </Text>
-                    </View>
-                  )}
                   <FlatList
                     ref={listRef}
-                    data={visibleComments}
+                    data={loading ? [] : visibleComments}
+                    ListEmptyComponent={loading ? (
+                      <View style={styles.loading}><ActivityIndicator /></View>
+                    ) : (
+                      <View style={styles.emptyWrap}>
+                        <Text style={[styles.emptyText, { color: tc.subtle }]}>
+                          {online ? "No comments yet." : "Can't load comments. No internet connection."}
+                        </Text>
+                      </View>
+                    )}
                     keyExtractor={(c) => c.id}
                     style={{ flex: 1 }}
                     contentContainerStyle={{ padding: 12, gap: 8, paddingBottom: 8 }}
@@ -553,7 +589,18 @@ export default function PostComments({ post, onClose, targetCommentId }: Props) 
                         listRef.current?.scrollToIndex({ index: info.index, animated: false, viewPosition: 0.3 });
                       }, 100);
                     }}
+                    extraData={pendingUndo}
                     renderItem={({ item }) => {
+                      const held = pendingUndo.get(`comment:${post.id}/${item.id}`);
+                      if (held) {
+                        return (
+                          <UndoRow
+                            label={held.label}
+                            onUndo={() => undoPending(`comment:${post.id}/${item.id}`)}
+                            style={{ paddingHorizontal: 4 }}
+                          />
+                        );
+                      }
                       const mine = item.authorUid === me?.uid;
                       const deleted = item.deleted === true;
                       return (
@@ -629,34 +676,157 @@ export default function PostComments({ post, onClose, targetCommentId }: Props) 
 
             {/* Composer: memoized child with its own text state (typing never re-renders the
                 thread) + per-post draft persistence, beacon-chat parity throughout. */}
-            <CommentComposer
-              draftKey={`@bekin_comment_draft_${me?.uid ?? 'anon'}:${post.id}`}
-              sending={sending}
-              onSend={handleSendBody}
-              onFocusScroll={focusScroll}
-              composerFocusedRef={composerFocusedRef}
-            />
+            {canComment ? (
+              <CommentComposer
+                draftKey={`@bekin_comment_draft_${me?.uid ?? 'anon'}:${post.id}`}
+                sending={sending}
+                onSend={handleSendBody}
+                onFocusScroll={focusScroll}
+                composerFocusedRef={composerFocusedRef}
+              />
+            ) : canComment === false ? (
+              <Text style={[styles.commentsOffText, styles.commentsOffLine, { color: tc.subtle, padding: 12 }]}>
+                Only {postAuthorName ? `${postAuthorName}'s` : "the author's"} friends and followers can comment.
+              </Text>
+            ) : null}
           </>
-        ) : (
-          /* Comments are off, hide thread, show banner only */
-          <View style={styles.commentsOffWrap}>
-            <Text style={styles.commentsOffIcon}>💬</Text>
-            <Text style={[styles.commentsOffText, { color: tc.subtle }]}>Comments are turned off</Text>
-          </View>
-        )}
-        </View>{/* end card */}
+  ) : (
+    /* Comments are off, hide thread, show banner only */
+    <ScrollView contentContainerStyle={{ padding: 12 }}>
+      <Text style={[styles.commentsOffText, styles.commentsOffLine, { color: tc.subtle }]}>Comments are turned off</Text>
+    </ScrollView>
+  );
+
+  const atPost = view === 'post' && !morph;
+  const atThread = view === 'comments' && !morph;
+  const padTop = insets.top + 8;
+  const padBottom = insets.bottom + 8;
+  const g = geo.current;
+  const lerp = (from: number, to: number) => fold.interpolate({ inputRange: [0, 1], outputRange: [from, to] });
+  const fullOpacity = fold.interpolate({ inputRange: [0, 0.45], outputRange: [1, 0], extrapolate: 'clamp' });
+  const foldedOpacity = fold.interpolate({ inputRange: [0.4, 0.9], outputRange: [0, 1], extrapolate: 'clamp' });
+  const threadOpacity = fold.interpolate({ inputRange: [0.35, 1], outputRange: [0, 1], extrapolate: 'clamp' });
+  const rowOpacity = fold.interpolate({ inputRange: [0, 0.3], outputRange: [1, 0], extrapolate: 'clamp' });
+
+  return (
+    <>
+      {/* Full-screen backdrop, tap outside card to close */}
+      <Pressable style={[StyleSheet.absoluteFill, styles.backdrop, { backgroundColor: tc.backdrop }]} onPress={onClose} />
+
+      {/* The card. Alone with the post it is as tall as the post and centered. With the thread it
+          fills the screen (beacon-chat parity), and the KeyboardAvoidingView shrinks it from the
+          bottom when the composer is focused, so the header stays pinned and the composer sits
+          flush on the keyboard. */}
+      <KeyboardAvoidingView
+        style={[styles.cardOuter, { paddingTop: padTop }, atPost && { justifyContent: 'center', paddingBottom: padBottom }]}
+        behavior="padding"
+        pointerEvents="box-none"
+        onLayout={(e) => { if (!kbVisible) geo.current.outerH = e.nativeEvent.layout.height; }}
+      >
+        <Animated.View
+          key={restKey}
+          onLayout={(e) => { if (atPost) { geo.current.cardY = e.nativeEvent.layout.y; geo.current.cardH = e.nativeEvent.layout.height; } }}
+          style={[
+            styles.card,
+            { backgroundColor: tc.card, borderColor: tc.border, marginBottom: kbVisible ? 0 : padBottom },
+            atPost && { flex: 0, flexShrink: 1, marginBottom: 0 },
+            morph && { flex: 0, marginBottom: 0, marginTop: lerp(g.cardY - padTop, 0), height: lerp(g.cardH, g.outerH - padTop - padBottom) },
+          ]}
+        >
+        {/* Header */}
+        <View style={[styles.header, { borderBottomColor: tc.border, backgroundColor: tc.headerBg }]}>
+          <Pressable
+            style={styles.headerLeft}
+            onPress={onOpenProfile ? () => { tap(); onOpenProfile(); } : undefined}
+            disabled={!onOpenProfile}
+            accessibilityRole={onOpenProfile ? 'button' : undefined}
+            accessibilityLabel={onOpenProfile ? `Open ${postAuthorName}'s profile` : undefined}
+          >
+            <View style={[styles.avatar, { backgroundColor: postAuthorColor }]}>
+              <Text style={styles.avatarTxt}>{(postAuthorName?.[0] || 'F').toUpperCase()}</Text>
+            </View>
+            <View>
+              <Text style={[styles.headerAuthor, { color: onOpenProfile ? tc.linkText : tc.text }]} numberOfLines={1}>{postAuthorName}</Text>
+              <Text style={[styles.headerWhen, { color: tc.subtle }]} accessibilityLabel={post.createdAt.toLocaleString()}>{longWhen(post.createdAt)}</Text>
+            </View>
+          </Pressable>
+          <Pressable
+            hitSlop={12}
+            onPress={() => { tap(); onClose(); }}
+            style={styles.closeBtn}
+            accessibilityRole="button"
+            accessibilityLabel="Close comments"
+          >
+            <Text style={[styles.closeIcon, { color: tc.subtle }]}>✕</Text>
+          </Pressable>
+        </View>
+
+        {/* The post. Whole when it is alone (a long one scrolls); folded to its first lines above
+            the thread, where tapping it unfolds it again. Both are here during the change, one
+            fading into the other while the space between them closes. */}
+        <Animated.View style={[styles.postArea, atPost && { flexShrink: 1 }, morph && { height: lerp(g.postH, g.foldH) }, !atPost && { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: tc.border }]}>
+          {!atThread ? (
+            <Animated.View style={[atPost ? { flexShrink: 1 } : styles.postLayer, { opacity: fullOpacity }]} pointerEvents={atPost ? 'auto' : 'none'}>
+              <ScrollView
+                ref={postScrollRef}
+                style={styles.postScroll}
+                contentContainerStyle={styles.postBody}
+                bounces={false}
+                onLayout={(e) => { if (atPost) geo.current.postH = e.nativeEvent.layout.height; }}
+              >
+                {post.title ? <Text selectable style={[styles.postBodyTitle, { color: tc.text }]}>{post.title}</Text> : null}
+                {post.url ? <LinkPreview url={post.url} /> : null}
+                {post.content ? <LinkifiedText text={post.content} style={[styles.postBodyText, { color: tc.text }]} linkColor={tc.linkText} /> : null}
+                <PostList url={post.url} authorUid={post.authorUid} postId={post.id} takeSuggestions={post.takeSuggestions} onCollapse={() => postScrollRef.current?.scrollTo({ y: 0, animated: true })} />
+              </ScrollView>
+            </Animated.View>
+          ) : null}
+          <Animated.View
+            style={[!atThread && styles.postLayer, { opacity: foldedOpacity }]}
+            pointerEvents={atThread ? 'auto' : 'none'}
+            onLayout={(e) => { geo.current.foldH = e.nativeEvent.layout.height; }}
+          >
+            <Pressable style={styles.postBodyFolded} onPress={() => { tap(); switchView('post'); }} accessibilityLabel="Show the whole post">
+              {post.title ? <Text numberOfLines={1} style={[styles.postFoldedTitle, { color: tc.text }]}>{post.title}</Text> : null}
+              {post.content ? <LinkifiedText text={post.content} selectable={false} numberOfLines={3} style={[styles.postFoldedText, { color: tc.text }]} linkColor={tc.linkText} /> : null}
+            </Pressable>
+          </Animated.View>
+        </Animated.View>
+
+        {/* Under the post alone: the way into its comments */}
+        {!atThread && commentsOn ? (
+          <Animated.View style={[{ opacity: rowOpacity }, morph && { height: lerp(50, 0), overflow: 'hidden' }]} pointerEvents={atPost ? 'auto' : 'none'}>
+            <Pressable
+              onPress={() => { tap(); switchView('comments'); }}
+              style={({ pressed }) => [styles.commentsBtn, { borderTopColor: tc.border }, pressed && { opacity: 0.7 }]}
+              accessibilityRole="button"
+            >
+              <MaterialCommunityIcons name="comment-outline" size={18} color={tc.linkText} />
+              <Text style={[styles.commentsBtnTxt, { color: tc.linkText }]}>{loading ? 'Comments' : commentLabel(visibleComments.length)}</Text>
+            </Pressable>
+          </Animated.View>
+        ) : null}
+
+        {/* The thread (or the comments-off line) */}
+        {!atPost ? (
+          <Animated.View style={{ flex: 1, opacity: threadOpacity }} pointerEvents={atThread ? 'auto' : 'none'}>
+            {thread}
+          </Animated.View>
+        ) : null}
+        </Animated.View>{/* end card */}
       </KeyboardAvoidingView>{/* end cardOuter */}
 
       {/* Android menu sheet */}
       {menuFor && Platform.OS !== 'ios' && (
         <Pressable style={[styles.menuBackdrop, { backgroundColor: tc.backdrop }]} onPress={() => setMenuFor(null)}>
           <View style={[styles.menuSheet, { backgroundColor: tc.card }]}>
-            <Pressable style={styles.menuItem} onPress={() => { if (menuFor) doReport(menuFor); }}>
-              <Text style={[styles.menuText, { color: tc.text }]}>Report</Text>
-            </Pressable>
+            {menuFor && me && menuFor.authorUid !== me.uid && (
+              <Pressable style={styles.menuItem} onPress={() => { if (menuFor) doReport(menuFor); }}>
+                <Text style={[styles.menuText, { color: tc.text }]}>Report</Text>
+              </Pressable>
+            )}
             {menuFor && me && menuFor.authorUid === me.uid && (
               <>
-                <View style={[styles.menuDivider, { backgroundColor: tc.border }]} />
                 <Pressable style={styles.menuItem} onPress={() => { if (menuFor) doDelete(menuFor); }}>
                   <Text style={[styles.menuText, styles.menuTextDestructive, { color: tc.danger }]}>Delete comment</Text>
                 </Pressable>
@@ -717,11 +887,24 @@ const styles = StyleSheet.create({
   },
   avatarTxt: { color: '#fff', fontWeight: '800', fontSize: 14 },
   headerAuthor: { fontWeight: '800', color: '#0B1426', fontSize: 14 },
+  headerWhen: { fontSize: 12, marginTop: 1 },
   closeBtn: { paddingHorizontal: 4 },
   closeIcon: { fontSize: 18, color: '#64748B' },
 
+  postScroll: { flexGrow: 0, flexShrink: 1 },
+  postArea: { overflow: 'hidden' },
+  postLayer: { position: 'absolute', top: 0, left: 0, right: 0 },
+  postBody: { paddingHorizontal: 20, paddingTop: 20, paddingBottom: 22 },
+  postBodyFolded: { paddingHorizontal: 16, paddingTop: 10, paddingBottom: 12 },
+  postFoldedTitle: { fontSize: 16, lineHeight: 22, fontWeight: '800', marginBottom: 2 },
+  postFoldedText: { fontSize: 14, lineHeight: 20 },
+  postBodyTitle: { fontSize: 24, lineHeight: 30, fontWeight: '800', marginBottom: 12 },
+  postBodyText: { fontSize: 18, lineHeight: 28 },
+  commentsBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, height: 50, borderTopWidth: StyleSheet.hairlineWidth },
+  commentsBtnTxt: { fontSize: 16, fontWeight: '800' },
+  commentsOffLine: { textAlign: 'center', paddingVertical: 20 },
   listArea: { flex: 1, position: 'relative' },
-  loading: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  loading: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingVertical: 32 },
   emptyWrap: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingVertical: 32 },
   emptyText: { color: '#9CA3AF', fontSize: 14 },
 

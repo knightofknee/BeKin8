@@ -29,6 +29,25 @@ const NOTE_CLEAR_MS = 3_000;
 // then hides itself. Past the deadline the hard gate takes over, so it never auto-hides.
 const BANNER_AUTO_HIDE_MS = 8_000;
 
+// Whether the grace-period banner is on screen right now, for Home: its setup bar and bell move
+// down under the banner only while it shows (it auto-hides after a few seconds).
+let bannerShown = false;
+const bannerListeners = new Set<(v: boolean) => void>();
+function setBannerShown(v: boolean) {
+  if (bannerShown === v) return;
+  bannerShown = v;
+  bannerListeners.forEach((l) => l(v));
+}
+export function useVerifyBannerShown(): boolean {
+  const [v, setV] = useState(bannerShown);
+  useEffect(() => {
+    bannerListeners.add(setV);
+    setV(bannerShown);
+    return () => { bannerListeners.delete(setV); };
+  }, []);
+  return v;
+}
+
 export default function VerifyEmailGate() {
   const { user } = useAuth();
   const { colors } = useTheme();
@@ -84,6 +103,10 @@ export default function VerifyEmailGate() {
   // so it comes back for ~8s on the next app launch but never lingers within a session.
   // Paused while the tour hides the banner (the countdown only runs while it's on screen).
   const bannerVisible = !!user && relevant && !gated && !dismissed && dismissedForUid !== user.uid && !tourActive;
+  useEffect(() => {
+    setBannerShown(bannerVisible);
+    return () => setBannerShown(false);
+  }, [bannerVisible]);
   useEffect(() => {
     if (!bannerVisible) return;
     const uid = user!.uid;
@@ -222,7 +245,7 @@ const styles = StyleSheet.create({
   },
   buttonOutline: { backgroundColor: "transparent", borderWidth: 1.5, marginTop: 10 },
   buttonText: { color: "#FFFFFF", fontSize: 15, fontWeight: "800" },
-  signOut: { marginTop: 16, padding: 4 },
+  signOut: { marginTop: 10, minHeight: 44, paddingHorizontal: 16, justifyContent: "center" },
   signOutText: { fontSize: 14, fontWeight: "700" },
   banner: {
     position: "absolute",

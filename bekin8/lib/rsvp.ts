@@ -8,7 +8,7 @@
 //           the original) for your chosen friend groups, and the server opens the ORIGINAL beacon's
 //           chat to them, so everyone ends up in one room. Rallies stack alongside your own beacon.
 import { useEffect, useState } from "react";
-import { Alert } from "react-native";
+import { Alert, Platform } from "react-native";
 import * as Notifications from "expo-notifications";
 import {
   Timestamp,
@@ -27,6 +27,7 @@ import {
 } from "firebase/firestore";
 import { auth, db } from "../firebase.config";
 import { getMillis } from "./millis";
+import { localZoneName } from "./beaconTz";
 import { resolveDisplayName } from "./names";
 import { ensureNotifyPermission } from "./notifyPermission";
 
@@ -209,6 +210,8 @@ export async function startRally(ogId: string, groupIds: string[]): Promise<bool
         message: msg,
         details: msg,
         active: true,
+        tzOffsetMin: new Date().getTimezoneOffset(),
+        ...(localZoneName() ? { tz: localZoneName() } : {}),
         scheduled: true,
         startAt: og?.startAt ?? Timestamp.now(),
         ...(og?.expiresAt instanceof Timestamp ? { expiresAt: og.expiresAt } : {}),
@@ -256,33 +259,23 @@ export async function stopRally(ogId: string): Promise<boolean> {
 }
 
 /**
- * After an RSVP: if chat notifications (users/{uid}.commentNotify) are off, offer to turn them on,
- * since "I'm in" without chat pings means missing "moved to 9pm". Asks on every RSVP while off.
+ * After an RSVP: chat notifications are on unless switched off in Settings (users/{uid}.commentNotify
+ * === false), so the only thing that can still be missing is the phone's own permission. Ask for
+ * that, once per RSVP, while it is undecided; never for someone who switched chats off.
  */
 async function offerChatNotifications() {
   const uid = auth.currentUser?.uid;
-  if (!uid) return;
+  // Not in a browser: there is no push there, and this put up a dialog after every RSVP.
+  if (!uid || Platform.OS === "web") return;
   try {
     const snap = await getDoc(doc(db, "users", uid));
-    if (snap.exists() && (snap.data() as any)?.commentNotify === true) return;
+    if (snap.exists() && (snap.data() as any)?.commentNotify === false) return;
+    const perm = await Notifications.getPermissionsAsync();
+    if (perm.granted || !perm.canAskAgain) return;
   } catch {
     return;
   }
-  Alert.alert("Get chat updates?", "Turn on notifications for messages in beacon chats you're in.", [
-    { text: "Not now", style: "cancel" },
-    {
-      text: "Turn on",
-      onPress: async () => {
-        try {
-          await setDoc(doc(db, "users", uid), { commentNotify: true }, { merge: true });
-          const perm = await Notifications.getPermissionsAsync();
-          if (!perm.granted) await ensureNotifyPermission();
-        } catch {
-          Alert.alert("Couldn't turn on", "You can turn this on in Settings.");
-        }
-      },
-    },
-  ]);
+  await ensureNotifyPermission("Turn on notifications to hear what people say in beacon chats you're in.");
 }
 
 /**

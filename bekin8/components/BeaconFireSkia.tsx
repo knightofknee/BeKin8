@@ -53,6 +53,7 @@ uniform float u_lean;       // sideways lean, as a fraction of height (wind)
 uniform float u_wind;       // gusts: 0 = still air, 1 = an exposed mountain top
 uniform float u_root;       // 0 = the plain bright base; 1 = a wood fire's root: separate hot pockets with
                             //     darker flame and fuel between, amber channels in the body, fine sparks
+uniform float u_flair;      // 0..1 the TOP of the flame curls: the tip hooks over one way, then the other
 uniform float u_grow;       // how long a column takes to reach full height once the front gets to it,
                             //     in base half-widths of front travel (2.4 = quick sweep, ~0.9 = a slow local catch)
 uniform vec3  u_col0;       // hot core
@@ -67,6 +68,9 @@ float vnoise(vec2 p){
   return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 float fbm(vec2 p){ float v = 0.0; float amp = 0.5; for (int i = 0; i < 5; i++){ v += amp * vnoise(p); p *= 2.02; amp *= 0.5; } return v; }
+
+// Integral of smoothstep(0, a, t) from 0 to t: how much "extra time" an event that eases in has added so far.
+float ramp(float t, float a){ float x = clamp(t / a, 0.0, 1.0); return a * (x * x * x - 0.5 * x * x * x * x) + max(t - a, 0.0); }
 
 half4 main(vec2 fragCoord){
   // A fire that is out draws NOTHING. (The height below is clamped to 1px so nothing divides by
@@ -105,14 +109,37 @@ half4 main(vec2 fragCoord){
   float tMed = u_time - (slot * 180.0 + hash(vec2(slot, 61.7)) * 60.0);
   float evMed = slot < 0.5 ? 0.0 : smoothstep(0.0, 0.6, tMed) * (1.0 - smoothstep(2.0, 3.2, tMed));
   float tBig = u_time - floor(u_time / 600.0) * 600.0;
-  float evBig = u_time < 600.0 ? 0.0 : smoothstep(0.0, 0.7, tBig) * (1.0 - smoothstep(2.9, 4.6, tBig));
+  // The 10-minute one is a STORM (Brian, 2026-12-04: "more extreme"): about 15 seconds, the fire
+  // laid nearly flat and pressed low, surging rather than holding one lean, sparks streaming off.
+  float evBig = u_time < 600.0 ? 0.0 : smoothstep(0.0, 1.4, tBig) * (1.0 - smoothstep(10.0, 15.0, tBig));
+  // SNOW SQUALL: 2 minutes in, then every 3 minutes, for about 10 seconds (Brian, 2026-12-06: 20 lasted
+  // too long). The snow itself is
+  // drawn by scenes/BeaconsScene on the same schedule: keep the two in step. Blustery, not one
+  // long push: the wind surges, slackens, and comes again.
+  float tSn = u_time - 120.0 - floor((u_time - 120.0) / 180.0) * 180.0;
+  float evSn = u_time < 120.0 ? 0.0 : smoothstep(0.0, 2.0, tSn) * (1.0 - smoothstep(6.0, 10.0, tSn));
   // An event takes the wind over: the ordinary swing fades under it, so it cannot cancel it out.
   gust = mix(gust, u_wind * wdir * 2.1, evMed * 0.85);
-  gust = mix(gust, u_wind * wdir * (3.0 + gFast * 0.25), evBig * 0.95);
-  float evt = max(evMed * 0.6, evBig) * min(u_wind, 1.0);
+  float squall = 1.5 + 0.9 * gFast + 1.4 * (vnoise(vec2(u_time * 0.9, 41.3)) - 0.5);
+  gust = mix(gust, u_wind * wdir * squall, evSn * 0.9);
+  float surge = 3.3 + 1.4 * vnoise(vec2(u_time * 1.4, 23.9)) + gFast * 0.4;
+  gust = mix(gust, u_wind * wdir * surge, evBig * 0.95);
+  float evt = max(max(evMed * 0.6, evSn * 0.7), evBig) * min(u_wind, 1.0);
+  // In a storm the fire does not just point sideways (Brian, 2026-12-04: "too chill... it should
+  // look faster than normal"). It BURNS FASTER: the flame's own clock runs ahead while the storm
+  // is on (tf), so the body streams, the tongues thrash and the sparks fly, at over twice the
+  // pace in a squall and about four times in the big one. The extra is the running integral of
+  // the storm's strength, so the speed eases up and back with no jump, ever. The top also whips
+  // (a fast flutter on the bend), and the flame is torn more ragged.
+  float nSn = u_time < 120.0 ? 0.0 : floor((u_time - 120.0) / 180.0);
+  float iSn = u_time < 120.0 ? 0.0 : nSn * (ramp(180.0, 2.0) - ramp(174.0, 4.0)) + ramp(tSn, 2.0) - ramp(tSn - 6.0, 4.0);
+  float nBig = floor(u_time / 600.0);
+  float iBig = u_time < 600.0 ? 0.0 : (nBig - 1.0) * (ramp(600.0, 1.4) - ramp(590.0, 5.0)) + ramp(tBig, 1.4) - ramp(tBig - 10.0, 5.0);
+  float tf = u_time + (1.4 * iSn + 3.0 * iBig) * min(u_wind, 1.0);
+  gust += evt * u_wind * wdir * 1.5 * (vnoise(vec2(u_time * 5.5, 77.0)) - 0.5);
   float up = max(-d.y, 0.0);
   float bend = (u_lean + gust * 0.12) * up + gust * 0.24 * up * up / fhFull;
-  float press = 1.0 - 0.16 * min(abs(gust), 1.6) / 1.6 * u_wind - 0.2 * evt;
+  float press = 1.0 - 0.16 * min(abs(gust), 1.6) / 1.6 * u_wind - 0.2 * evt - 0.14 * evBig * min(u_wind, 1.0);
   float xn = (d.x - bend) / halfW;
   // The front has to cross the whole base (1 + |catch| half-widths) and then the last column has
   // to finish growing (u_grow more). Small u_grow = the front moves slowly and each column takes
@@ -141,17 +168,25 @@ half4 main(vec2 fragCoord){
   //      tip. A real fire engulfs the top of its fuel; the old profile pinched the base to nothing
   //      and every skin read as a tiny-bottomed teardrop perched on the wood. ----
   if (yn > -0.08 && yn < 1.7) {
-    vec2 p = vec2(xn * 1.6, ynN * 3.0 - u_time * u_speed);
+    vec2 p = vec2(xn * 1.6, ynN * 3.0 - tf * u_speed);
     float n = fbm(p + fbm(p * 0.6));
-    float sway = (n - 0.5) * (0.10 + yn * 0.9) * u_turb;  // little sway at the base, grows upward
+    float sway = (n - 0.5) * (0.10 + yn * 0.9) * u_turb * (1.0 + 0.9 * evt);  // little sway at the base, grows upward
+    // FLAIR (Brian, 2026-12-04): a little whimsy at the TOP only. The body, its noise and its
+    // crackle are untouched; above about half height a wave climbs the flame so the tip hooks
+    // over one way and then the other, and whatever tears off curls with it. Its phase wanders,
+    // so it never ticks like a metronome.
+    float fph = vnoise(vec2(u_time * 0.19, 5.5)) * 6.2832;
+    float fw = smoothstep(0.42, 1.2, yn);
+    sway += u_flair * fw * fw * 0.4
+          * (sin(ynN * 4.0 - u_time * 2.3 + fph) * 0.65 + sin(ynN * 8.0 - u_time * 3.7 - fph * 1.3) * 0.35);
     // TONGUES: the top edge breaks into u_tcount tips, each rising and falling on its own, so a
     // skin's fire has a silhouette of its own (one calm column, three dancing tongues, ...).
-    float tph = xn * u_tcount * 1.5708 + (vnoise(vec2(u_time * 0.8, 3.1)) - 0.5) * 3.0;
-    float tw = 0.5 + 0.5 * sin(tph * 2.0 + vnoise(vec2(xn * 1.3 + 9.0, u_time * 1.6)) * 3.0);
+    float tph = xn * u_tcount * 1.5708 + (vnoise(vec2(tf * 0.8, 3.1)) - 0.5) * 3.0;
+    float tw = 0.5 + 0.5 * sin(tph * 2.0 + vnoise(vec2(xn * 1.3 + 9.0, tf * 1.6)) * 3.0);
     // u_root: the tongues are UNEQUAL and trade places (one shoulder rises while another thins),
     // instead of an even crown bobbing in step.
-    float tamp = mix(1.0, 0.35 + 1.25 * vnoise(vec2(xn * u_tcount * 0.8 + 3.0, u_time * 0.6)), u_root);
-    float top = 1.0 - min(u_tongues * 0.55 * tw * tamp, 0.62) * smoothstep(0.12, 0.6, yn);
+    float tamp = mix(1.0, 0.35 + 1.25 * vnoise(vec2(xn * u_tcount * 0.8 + 3.0, tf * 0.6)), u_root);
+    float top = 1.0 - min(u_tongues * (0.55 + 0.3 * evt) * tw * tamp, 0.62) * smoothstep(0.12, 0.6, yn);
     float yt = yn / max(top, 0.35);                  // height measured against this column's own tip
     // The bottom FADES into the wood at full width. It used to narrow to nothing just under the
     // seat, which drew the bright core as a downward triangle sitting on the logs.
@@ -161,10 +196,10 @@ half4 main(vec2 fragCoord){
     float dist = abs(xn + sway) / width;
     float body = (1.0 - smoothstep(0.5, 1.0, dist))
                * (1.0 - smoothstep(0.9, 1.32, yt))
-               * smoothstep(0.2, 0.65, n + (1.0 - dist) * 0.5);
+               * smoothstep(0.2 + 0.1 * evt, 0.65 + 0.06 * evt, n + (1.0 - dist) * 0.5);   // torn more ragged in a storm
     // LICKS: flame that tears off the top and climbs on its own before it burns out.
     if (u_licks + u_wind > 0.001) {
-      float ln = fbm(vec2(xn * 2.4 + 5.0, yn * 2.2 - u_time * u_speed * 1.25));
+      float ln = fbm(vec2(xn * 2.4 + 5.0, yn * 2.2 - tf * u_speed * 1.25));
       float lick = smoothstep(0.54, 0.68, ln)
                  * smoothstep(0.7, 0.95, yn) * (1.0 - smoothstep(1.15, mix(1.65, 1.38, u_root), yn))
                  * smoothstep(0.55, 1.0, u_spread)       // nothing tears off a fire that is still catching
@@ -227,9 +262,9 @@ half4 main(vec2 fragCoord){
   // ---- rising EMBER glints ----
   for (int i = 0; i < 8; i++){
     float fi = float(i);
-    float on = step(fi + 0.5, u_embers + 5.0 * u_ignite * u_root);   // a burst of sparks as it takes
+    float on = step(fi + 0.5, u_embers + 5.0 * u_ignite * u_root + 4.0 * evBig * min(u_wind, 1.0));   // a burst of sparks as it takes
     float sp = 0.35 + hash(vec2(fi, 1.7)) * 0.4;
-    float ph = fract(u_time * sp + hash(vec2(fi, 4.2)));
+    float ph = fract(tf * sp + hash(vec2(fi, 4.2)));
     float ey = -fhAll * (0.55 + ph * 1.1);
     float ex = (hash(vec2(fi, 7.3)) - 0.5) * fhAll * 0.7 * (0.2 + ph)
              + (u_lean + gust * 0.34) * (-ey);          // sparks go with the wind
@@ -255,6 +290,8 @@ export type FlameLook = {
   wind?: number;
   /** 1 = a wood fire's root: hot pockets, amber channels, unequal tongues, fine sparks (The Beacons). */
   root?: number;
+  /** 0..1: the top of the flame curls over, one way then the other (The Beacons). Body untouched. */
+  flair?: number;
   /** Ignition: how slowly each part of the wood comes up once the fire reaches it (see u_grow). */
   grow?: number;
 };
@@ -273,6 +310,7 @@ export function lookUniforms(l: FlameLook) {
     u_lean: l.lean ?? 0,
     u_wind: l.wind ?? 0,
     u_root: l.root ?? 0,
+    u_flair: l.flair ?? 0,
     u_grow: l.grow ?? 2.4,
   };
 }

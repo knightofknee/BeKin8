@@ -15,6 +15,7 @@ import * as Clipboard from "expo-clipboard";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import { useTheme } from "../providers/ThemeProvider";
 import { tap } from "../utils/haptics";
+import { parseListLink } from "../lib/outsideLinks";
 
 interface OGData {
   title?: string;
@@ -62,8 +63,17 @@ function Shimmer({ width, height, colors: c }: { width: number | `${number}%`; h
   );
 }
 
+// ── A list on someone's profile ──────────────────────────────────────
+// A post that shares a list (the ... on a list, "Post list") carries a list link. It never leaves
+// the app and has no web preview to fetch: it opens the profile with that list open.
 // ── Main component ───────────────────────────────────────────────────
+// A list post's link is the list, which the post draws itself (components/PostList), so it gets no
+// link line at all (Brian, 2026-12-06: the list is in the post; the profile adds nothing).
 export default function LinkPreview({ url }: { url: string }) {
+  return parseListLink(url) ? null : <WebLinkPreview url={url} />;
+}
+
+function WebLinkPreview({ url }: { url: string }) {
   const { colors } = useTheme();
   // Seed from the module cache so an already-resolved URL renders its card immediately.
   const [og, setOg] = useState<OGData | null>(() => {

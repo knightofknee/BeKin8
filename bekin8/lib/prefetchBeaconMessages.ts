@@ -27,13 +27,13 @@ const PREFETCH_LIMIT = 50;
 export function prefetchBeaconMessages(beaconId: string, n: number = PREFETCH_LIMIT) {
   if (!beaconId) return;
   if (prefetched.has(beaconId) || inFlight.has(beaconId)) return;
-  inFlight.add(beaconId);
   // The array-contains filter mirrors ChatRoom's listener and is required, not an optimization:
   // the ChatMessages read rule is `uid in resource.data.audienceUids`, and Firestore rejects any
   // query whose own constraints don't prove the rule. Without it this warms nothing and the cache
   // stays cold (silently, since prefetch swallows errors).
   const meUid = auth.currentUser?.uid;
   if (!meUid) return;
+  inFlight.add(beaconId);
   const q = query(
     collection(db, 'Beacons', beaconId, 'ChatMessages'),
     where('audienceUids', 'array-contains', meUid),

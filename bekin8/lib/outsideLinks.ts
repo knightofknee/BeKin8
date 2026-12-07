@@ -29,6 +29,29 @@ export function buildProfileUrl(username: string): string {
   return `${PROFILE_WEB_BASE}/${encodeURIComponent(username.trim().toLowerCase())}`;
 }
 
+// ---- lists ----
+// A list on someone's profile. It is the profile link plus which list, so it lands on the profile
+// everywhere (the web page ignores the extra part) and the app opens that list on top of it.
+// A post that shares a list carries this as its link (app/create-post.tsx).
+const LIST_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+export function buildListUrl(username: string, listId: string): string {
+  return `${buildProfileUrl(username)}?list=${encodeURIComponent(listId)}`;
+}
+
+/** The profile and list out of a list link, or null when the link is anything else. */
+export function parseListLink(url: string | null | undefined): { username: string; listId: string } | null {
+  if (!url) return null;
+  const m = url.trim().match(/^(?:bekin8:\/\/bekin\/|https:\/\/www\.waldgrave\.com\/bekin\/)u\/([^/?#]{1,120})\/?\?list=([A-Za-z0-9_-]{1,64})$/i);
+  if (!m) return null;
+  try {
+    const username = decodeURIComponent(m[1]).trim();
+    return username && LIST_ID_RE.test(m[2]) ? { username, listId: m[2] } : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The post id out of a route param or pasted text, or null when it is not shaped like one. */
 export function coercePostId(raw: string | null | undefined): string | null {
   const id = (raw || "").trim();
@@ -92,13 +115,15 @@ export function shareProfileLink(username: string): Promise<ShareLinkResult> {
 }
 
 /**
- * Share a post by id. Reads the post first, so a post that is not public is never shared:
- * "private" comes back instead and nothing opens.
+ * Share a post by id. Any post can be shared (Brian, 2026-12-06: "we should share things"), except
+ * an "Only me" one, which comes back "private". The link is the same either way: a public post opens
+ * for anyone, on the web too; any other post opens in the app for the people who can already see
+ * it, and its web page shows nothing of it (functions/src/publicPages.ts reads only public posts).
  */
 export async function sharePostLink(postId: string): Promise<ShareLinkResult> {
   try {
     const snap = await getDoc(doc(db, "Posts", postId));
-    if (!snap.exists() || !postHasOutsideLink(snap.data())) return "private";
+    if (!snap.exists() || (snap.data() as any)?.visibility === "me") return "private";
   } catch {
     return "private";
   }

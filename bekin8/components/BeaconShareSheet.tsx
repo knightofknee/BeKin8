@@ -3,7 +3,9 @@
 //
 //   Text people   a group text from the owner's own number to "text friends" picked from their
 //                 contacts (kept on this device only). The composer opens filled in; they press send.
-//   Share link    the system share sheet.
+//   Copy link     just the link, for pasting anywhere else (Brian, 2026-12-06: second place,
+//                 under the group text).
+//   Share         the system share sheet.
 //
 // Both send the same thing (lib/beaconShare composeBeaconText): the sender's own words if they
 // typed any, a line DESCRIBING the beacon (third person, like the push), the web line and link,
@@ -13,6 +15,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { ActivityIndicator, Alert, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
+import * as Clipboard from "expo-clipboard";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useTheme } from "../providers/ThemeProvider";
 import { useAuth } from "../providers/AuthProvider";
@@ -31,7 +34,7 @@ import {
   type TextFriend,
 } from "../lib/beaconShare";
 import { track } from "../lib/analytics";
-import { press, success, tap } from "../utils/haptics";
+import { press, selection, success, tap } from "../utils/haptics";
 
 type Props = {
   visible: boolean;
@@ -61,6 +64,10 @@ export default function BeaconShareSheet({ visible, onClose, beacon, noFriendsYe
   // The sender's own optional words: the third part of the text, under their name.
   const [note, setNote] = useState("");
   const [demoNote, setDemoNote] = useState(false);
+  const [copied, setCopied] = useState(false);
+  // Taken off the text list while the sheet is open: each stays as an Undo chip in its place until
+  // the sheet closes (Brian, 2026-12-06). Saved lists never include them.
+  const [gone, setGone] = useState<ReadonlySet<string>>(new Set());
 
   const loadUrl = useCallback(() => {
     if (!uid || !beacon) return;
@@ -76,6 +83,8 @@ export default function BeaconShareSheet({ visible, onClose, beacon, noFriendsYe
     if (!visible || !uid || !beacon) return;
     setNote("");
     setDemoNote(false);
+    setCopied(false);
+    setGone(new Set());
     if (demo) {
       setUrl(DEMO_URL);
       setUrlFailed(false);
@@ -87,9 +96,15 @@ export default function BeaconShareSheet({ visible, onClose, beacon, noFriendsYe
     loadTextFriends(uid).then(setFriends);
   }, [visible, uid, beacon?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const update = (next: TextFriend[]) => {
+  const update = (next: TextFriend[], goneNow: ReadonlySet<string> = gone) => {
     setFriends(next);
-    if (uid) void saveTextFriends(uid, next);
+    if (uid) void saveTextFriends(uid, next.filter((f) => !goneNow.has(f.id)));
+  };
+  const setGoneAndSave = (id: string, isGone: boolean) => {
+    const g = new Set(gone);
+    if (isGone) g.add(id); else g.delete(id);
+    setGone(g);
+    update(friends, g);
   };
 
   // Adding people: the system picker comes back after each pick until cancelled, so a whole
@@ -100,7 +115,17 @@ export default function BeaconShareSheet({ visible, onClose, beacon, noFriendsYe
     setBusy("pick");
     const before = friends.length;
     let after = before;
-    const res = await pickTextFriends(friends, (next) => { after = next.length; update(next); });
+    const res = await pickTextFriends(friends, (next) => {
+      after = next.length;
+      // Picking someone I just took off brings them back as they are now.
+      const picked = next[next.length - 1];
+      if (picked && gone.has(picked.id)) {
+        const g = new Set(gone);
+        g.delete(picked.id);
+        setGone(g);
+        update(next, g);
+      } else update(next);
+    });
     setBusy(null);
     if (after > before) track("text_friend_added", { count: after - before });
     if (res === "no-phone") {
@@ -108,11 +133,11 @@ export default function BeaconShareSheet({ visible, onClose, beacon, noFriendsYe
     } else if (res === "denied") {
       Alert.alert("Contacts are off", "Allow contacts for BeKin in Settings to pick people to text.");
     } else if (res === "unavailable") {
-      Alert.alert("Can't open contacts", "Use Share link instead, and pick people in your messaging app.");
+      Alert.alert("Can't open contacts", "Use Share instead, and pick people in your messaging app.");
     }
   };
 
-  const selected = friends.filter((f) => f.on);
+  const selected = friends.filter((f) => f.on && !gone.has(f.id));
 
   const sendText = async () => {
     if (busy || !url || !selected.length || !beacon) return;
@@ -126,7 +151,7 @@ export default function BeaconShareSheet({ visible, onClose, beacon, noFriendsYe
       success();
       onClose(true);
     } else if (res === "unavailable") {
-      Alert.alert("This device can't send texts", "Use Share link instead and pick how to send it.");
+      Alert.alert("This device can't send texts", "Use Share instead and pick how to send it.");
     }
   };
 
@@ -143,11 +168,22 @@ export default function BeaconShareSheet({ visible, onClose, beacon, noFriendsYe
     }
   };
 
+  // Just the link. The sheet stays open (they may still text people); the button says Copied.
+  const copyLink = async () => {
+    if (!url) return;
+    tap();
+    if (demo) return setDemoNote(true);
+    await Clipboard.setStringAsync(url);
+    track("beacon_share_copy");
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
   const ready = !!url;
 
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={() => onClose()}>
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={() => onClose()} statusBarTranslucent navigationBarTranslucent>
+      <KeyboardAvoidingView style={{ flex: 1 }} behavior="padding">
       <Pressable style={st.backdrop} onPress={() => onClose()} accessibilityLabel="Close" />
       <View style={[st.sheet, { backgroundColor: colors.card, paddingBottom: Math.max(insets.bottom, 12) + 8 }]}>
         <View style={[st.grabber, { backgroundColor: colors.border }]} />
@@ -196,7 +232,18 @@ export default function BeaconShareSheet({ visible, onClose, beacon, noFriendsYe
         {canText ? (
           <>
             <ScrollView style={[st.chipsScroll, { marginTop: 14 }]} contentContainerStyle={st.chips} keyboardShouldPersistTaps="handled">
-              {friends.map((f) => (
+              {friends.map((f) => gone.has(f.id) ? (
+                <Pressable
+                  key={f.id}
+                  onPress={() => { selection(); setGoneAndSave(f.id, false); }}
+                  style={[st.chip, { borderColor: colors.border, borderStyle: "dashed" }]}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Undo removing ${f.name}`}
+                >
+                  <Text style={[st.chipTxt, { color: colors.subtle, fontStyle: "italic" }]} numberOfLines={1}>Removed {f.name}</Text>
+                  <Text style={[st.chipTxt, { color: colors.primary, fontWeight: "800" }]}>Undo</Text>
+                </Pressable>
+              ) : (
                 <View key={f.id} style={st.chipWrap}>
                   <Pressable
                     onPress={() => { tap(); update(friends.map((x) => (x.id === f.id ? { ...x, on: !x.on } : x))); }}
@@ -213,7 +260,7 @@ export default function BeaconShareSheet({ visible, onClose, beacon, noFriendsYe
                   </Pressable>
                   {/* the x on the corner takes them off the list */}
                   <Pressable
-                    onPress={() => { tap(); update(friends.filter((x) => x.id !== f.id)); }}
+                    onPress={() => { tap(); setGoneAndSave(f.id, true); }}
                     hitSlop={6}
                     style={[st.chipX, { backgroundColor: colors.card, borderColor: colors.border }]}
                     accessibilityRole="button"
@@ -237,8 +284,8 @@ export default function BeaconShareSheet({ visible, onClose, beacon, noFriendsYe
                 <Text style={[st.chipTxt, { color: colors.primary }]}>Add from contacts</Text>
               </Pressable>
             </ScrollView>
-            {/* Two ways out, two buttons: a group text to the contacts picked above (off until
-                someone is picked), or the link through the system share sheet. */}
+            {/* The ways out, in order: a group text to the contacts picked above (off until
+                someone is picked), just the link, or the whole message through the system share sheet. */}
             <Pressable
               onPress={sendText}
               disabled={!!busy || !selected.length || !ready}
@@ -264,6 +311,17 @@ export default function BeaconShareSheet({ visible, onClose, beacon, noFriendsYe
         ) : null}
 
         <Pressable
+          onPress={copyLink}
+          disabled={!ready}
+          style={({ pressed }) => [st.secondary, { borderColor: colors.border }, !ready && { opacity: 0.45 }, pressed && { opacity: 0.8 }]}
+          accessibilityRole="button"
+          accessibilityLabel={copied ? "Link copied" : "Copy link"}
+        >
+          <Ionicons name={copied ? "checkmark" : "link-outline"} size={18} color={colors.primary} />
+          <Text style={[st.secondaryTxt, { color: colors.primary }]}>{copied ? "Copied" : "Copy link"}</Text>
+        </Pressable>
+
+        <Pressable
           onPress={shareLink}
           disabled={!ready || !!busy}
           style={({ pressed }) => [
@@ -279,7 +337,7 @@ export default function BeaconShareSheet({ visible, onClose, beacon, noFriendsYe
           ) : (
             <>
               <Ionicons name="share-outline" size={18} color={canText ? colors.primary : "#fff"} />
-              <Text style={canText ? [st.secondaryTxt, { color: colors.primary }] : st.primaryTxt}>Share link</Text>
+              <Text style={canText ? [st.secondaryTxt, { color: colors.primary }] : st.primaryTxt}>Share</Text>
             </>
           )}
         </Pressable>

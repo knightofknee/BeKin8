@@ -76,7 +76,9 @@ function Row({ item, busy, onRemove, onBlock, notify = false, onToggleNotify, on
         <Pressable
           disabled={disabled}
           onPress={() => { warning(); onBlock(); }}
-          hitSlop={8}
+          hitSlop={4}
+          accessibilityRole="button"
+          accessibilityLabel="Block"
           style={[styles.iconBtn, { opacity: disabled ? 0.5 : 1, backgroundColor: colors.inputBg, borderColor: colors.border }]}
         >
           <Text style={styles.iconTxt}>⛔</Text>
@@ -84,7 +86,9 @@ function Row({ item, busy, onRemove, onBlock, notify = false, onToggleNotify, on
         <Pressable
           disabled={disabled}
           onPress={() => { warning(); onRemove(); }}
-          hitSlop={8}
+          hitSlop={4}
+          accessibilityRole="button"
+          accessibilityLabel="Remove friend"
           style={[styles.iconBtn, { opacity: disabled ? 0.5 : 1, backgroundColor: colors.inputBg, borderColor: colors.border }]}
         >
           <Text style={styles.iconTxt}>🗑️</Text>

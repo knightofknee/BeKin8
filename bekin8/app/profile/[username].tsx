@@ -1,5 +1,5 @@
 // app/profile/[username].tsx
-import React, { useEffect, useState, useCallback, useRef } from 'react';
+import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import {
   ActivityIndicator,
   View,
@@ -20,6 +20,7 @@ import {
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTourTarget } from '../../providers/TourProvider';
+import { goTab } from '../../lib/nav';
 import { auth, db } from '../../firebase.config';
 import { ucsDelete } from '../../lib/ucs/api';
 import {
@@ -40,14 +41,27 @@ import {
   serverTimestamp,
 } from 'firebase/firestore';
 import PostComments from '../../components/PostComments';
+import ListViewModal from '../../components/ListViewModal';
+import PostList, { ListRows } from '../../components/PostList';
+import ListSuggestions from '../../components/ListSuggestions';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import LinkifiedText from '../../components/LinkifiedText';
 import { useTheme } from '../../providers/ThemeProvider';
 import { useOnline } from '../../providers/NetworkProvider';
+import { commentsOnFor, commentsRowLabel, postCommentsFlag, switchPostComments } from '../../lib/postCommentsSwitch';
 import { useAuth } from '../../providers/AuthProvider';
 import { tap, press, warning, selection } from '../../utils/haptics';
-import { shareProfileLink } from '../../lib/outsideLinks';
+import { parseListLink, shareProfileLink } from '../../lib/outsideLinks';
 import { followerLabel } from '../../lib/publicSearch';
+import { effectiveVisibility, setPostVisibility, visibilityLabel, visibilityOf, type PostVisibility } from '../../lib/postVisibility';
+import { canSeeList, listVisibilityOf, setListVisibility, type ListVisibility } from '../../lib/listVisibility';
+import VisibilityMenuRows from '../../components/VisibilityMenuRows';
+import PostMenu from '../../components/PostMenu';
+import ExpandButton from '../../components/ExpandButton';
+import EditPostModal from '../../components/EditPostModal';
+import { blockAuthor, deletePost, reportPost, sharePost } from '../../lib/postActions';
+import { quoteOf, schedulePending, undoPending, usePendingUndo, useUndoOwner } from '../../lib/pendingUndo';
+import UndoRow from '../../components/UndoRow';
 
 const PAGE_SIZE = 15;
 
@@ -102,8 +116,11 @@ interface Post {
   authorCommentsEnabled: boolean;
   /** Posted as a complaint (create-post complaint mode); spice = its peppers. */
   complaint?: boolean;
+  takeSuggestions?: boolean;
   spice?: number;
   feedHidden?: boolean;
+  /** The author's choice of who sees it (lib/postVisibility). */
+  visibility?: PostVisibility;
   _timestamp: number;
 }
 
@@ -140,6 +157,7 @@ interface UserList {
   items: ListItem[];
   order?: number;
   style?: 'bullets' | 'numbers';
+  visibility: ListVisibility;
 }
 
 function toDate(rawTs: any): Date {
@@ -158,11 +176,13 @@ function toTimestamp(rawTs: any): number {
 }
 
 export default function ProfileScreen() {
-  const { username, editDisplayName } = useLocalSearchParams<{ username: string; editDisplayName?: string }>();
+  const { username, editDisplayName, list: listParam } = useLocalSearchParams<{ username: string; editDisplayName?: string; list?: string }>();
   const router = useRouter();
   const me = auth.currentUser;
   const { colors } = useTheme();
   const online = useOnline();
+  const undoOwner = useUndoOwner();
+  const pendingUndo = usePendingUndo();
   const [loadError, setLoadError] = useState(false);
 
   const [resolvedUid, setResolvedUid] = useState<string | null>(null);
@@ -188,17 +208,28 @@ export default function ProfileScreen() {
   const [followBusy, setFollowBusy] = useState(false);
   const [posts, setPosts] = useState<Post[]>([]);
   const [loading, setLoading] = useState(true);
+  // The posts load after the profile itself; the header, bio and lists never wait on them.
+  const [postsLoading, setPostsLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(true);
   const [lastDoc, setLastDoc] = useState<QueryDocumentSnapshot | null>(null);
   const [selectedPost, setSelectedPost] = useState<Post | null>(null);
+  // A tap on the post opens on the post; a tap on its comment count opens on the comments.
+  const [openOn, setOpenOn] = useState<'post' | 'comments'>('post');
 
   // Lists
-  const [lists, setLists] = useState<UserList[]>([]);
+  // Every list of this profile as read; `lists` below is the ones this viewer may see
+  // (lib/listVisibility: Only me / Friends only / Public).
+  const [allLists, setLists] = useState<UserList[]>([]);
+  const lists = useMemo(() => {
+    const isOwner = !!(me && resolvedUid && me.uid === resolvedUid);
+    return allLists.filter((l) => canSeeList(l.visibility, { isOwner, inCircle: inTheirCircle, ownerPublic: targetPublic }));
+  }, [allLists, me?.uid, resolvedUid, inTheirCircle, targetPublic]);
   const [expandedListId, setExpandedListId] = useState<string | null>(null);
   const [editingList, setEditingList] = useState<UserList | null>(null);
   const [editTitle, setEditTitle] = useState('');
-  const [editItems, setEditItems] = useState<ListItem[]>([]);
+  // removed: taken out while editing; it shows as an Undo row until Save or Cancel.
+  const [editItems, setEditItems] = useState<(ListItem & { removed?: boolean })[]>([]);
   const [showColorPicker, setShowColorPicker] = useState(false);
 
   // Display name editing
@@ -247,22 +278,31 @@ export default function ProfileScreen() {
   // List menu
   const [listMenuFor, setListMenuFor] = useState<UserList | null>(null);
   const listTapRef = useRef(0);
+  // A LIST LINK (?list=ID, from a post that shares a list): the page scrolls to that list and
+  // the list opens on top of it, whole, the way a tapped post does.
+  const [viewList, setViewList] = useState<UserList | null>(null);
+  const flatRef = useRef<FlatList<Post>>(null);
+  const listSectionY = useRef(0);
+  const listCardY = useRef<Record<string, number>>({});
+  const openedListRef = useRef<string | null>(null);
+  useEffect(() => {
+    const id = typeof listParam === 'string' ? listParam : '';
+    if (!id || loading || openedListRef.current === id) return;
+    const target = lists.find((l) => l.id === id);
+    if (!target) return;
+    openedListRef.current = id;
+    setViewList(target);
+    // After a beat, so the header has been laid out and the list's place is known.
+    const t = setTimeout(() => {
+      const y = listSectionY.current + (listCardY.current[id] ?? 0);
+      flatRef.current?.scrollToOffset({ offset: Math.max(0, y - 12), animated: false });
+    }, 350);
+    return () => clearTimeout(t);
+  }, [listParam, lists, loading]);
 
   // Post menu
   const [menuFor, setMenuFor] = useState<Post | null>(null);
   const [editingPost, setEditingPost] = useState<Post | null>(null);
-  // Shows the edit modal's dismiss-keyboard icon (the old iOS InputAccessoryView Done bar
-  // renders blank on the new architecture).
-  const [kbVisible, setKbVisible] = useState(false);
-  useEffect(() => {
-    const show = Keyboard.addListener(Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow', () => setKbVisible(true));
-    const hide = Keyboard.addListener(Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide', () => setKbVisible(false));
-    return () => { show.remove(); hide.remove(); };
-  }, []);
-  const [editPostTitle, setEditPostTitle] = useState('');
-  const [editPostContent, setEditPostContent] = useState('');
-  const [editPostUrl, setEditPostUrl] = useState('');
-  const [editPostSaving, setEditPostSaving] = useState(false);
 
   const isOwnProfile = !!(me && resolvedUid && me.uid === resolvedUid);
 
@@ -288,7 +328,23 @@ export default function ProfileScreen() {
       limit(1)
     );
     viaPublicRef.current = false;
-    getDocs(inAudience).then(async (first) => {
+    // MY OWN PROFILE needs no lookup to start: who I am is already in memory. This used to sit on
+    // a skeleton until the username query answered, and that query has no deadline, so a
+    // connection that had gone quiet (Brian, 2026-12-04: Edit profile spun until he backed out
+    // and tried again) left the whole screen empty. The query below still runs and fills in the
+    // rest (bio, follower count).
+    const mine = !!myProfile?.username && myProfile.username.toLowerCase() === lower && myUid !== '__none__';
+    if (mine) {
+      setResolvedUid(myUid);
+      setResolvedUsername(myProfile!.username);
+      setDisplayName((cur) => cur || myProfile!.displayName || myProfile!.username);
+      if (myProfile!.avatarColor) setProfileColor(myProfile!.avatarColor);
+      setAuthorCommentsEnabled(myProfile!.commentsEnabled === true);
+      setLoading(false);
+    }
+    let live = true;
+    let settled = false;
+    const lookup = () => getDocs(inAudience).then(async (first) => {
       if (!first.empty) return first;
       const pub = await getDocs(asPublic);
       if (pub.empty) return pub;
@@ -298,8 +354,19 @@ export default function ProfileScreen() {
       if (blockedMe) return first;
       viaPublicRef.current = true;
       return pub;
-    }).then((snap) => {
+    });
+    // One quiet second try: a lookup that has said nothing for 6 seconds is asked again, which is
+    // what backing out and reopening did by hand. Whichever answers first wins.
+    const first = lookup();
+    const again = new Promise<Awaited<ReturnType<typeof lookup>>>((resolve, reject) => {
+      const t = setTimeout(() => { if (live && !settled) lookup().then(resolve, reject); }, 6000);
+      first.then(() => clearTimeout(t), () => clearTimeout(t));
+    });
+    Promise.race([first, again]).then((snap) => {
+      settled = true;
+      if (!live) return;
       if (snap.empty) {
+        if (mine) return; // my own profile is already on screen
         setNotFound(true);
         setLoading(false);
         return;
@@ -317,7 +384,10 @@ export default function ProfileScreen() {
       setTargetPublic(data.publicProfile === true);
       setFollowerCount(typeof data.followerCount === 'number' ? data.followerCount : null);
       setInTheirCircle(Array.isArray(data.audienceUids) && data.audienceUids.includes(myUid));
+      setLoading(false);
     }).catch((err: any) => {
+      settled = true;
+      if (!live || mine) return;
       // Profiles are audience-scoped, so a profile outside my audience (not a friend, and not a
       // mutually-opted-in friend-of-friend) comes back permission-denied. Surface that as plain
       // "not found" rather than an error: it is the correct answer for this viewer, and it avoids
@@ -331,14 +401,19 @@ export default function ProfileScreen() {
       setLoadError(true);
       setLoading(false);
     });
-  }, [username]);
+    return () => { live = false; };
+  }, [username, myProfile?.username]);
 
   // Load lists
   useEffect(() => {
     if (!resolvedUid) return;
     const col = collection(db, 'Profiles', resolvedUid, 'lists');
+    // Ask only for what I may see (lib/listVisibility): the read rule checks each list's
+    // visibility, and Firestore refuses a query that could return a list I may not read.
+    const mine = me?.uid === resolvedUid;
+    const allowed = inTheirCircle ? ['public', 'friends'] : ['public'];
     const unsub = onSnapshot(
-      col,
+      mine ? col : query(col, where('visibility', 'in', allowed)),
       (snap) => {
         const arr: UserList[] = [];
         snap.forEach((d) => {
@@ -349,6 +424,7 @@ export default function ProfileScreen() {
             items: Array.isArray(data.items) ? data.items : [],
             order: typeof data.order === 'number' ? data.order : (data.createdAt || 0),
             style: data.style === 'numbers' ? 'numbers' : 'bullets',
+            visibility: listVisibilityOf(data),
           });
         });
         // Fallback sort for lists without order field
@@ -358,7 +434,7 @@ export default function ProfileScreen() {
       () => {}
     );
     return unsub;
-  }, [resolvedUid]);
+  }, [resolvedUid, me?.uid, inTheirCircle]);
 
   const toPost = (id: string, data: any, uid: string, commentsOn: boolean): Post => {
     const rawTs = data.timestamp ?? data.createdAt;
@@ -370,11 +446,13 @@ export default function ProfileScreen() {
       content: data.content ?? '',
       url: data.url ?? data.link ?? data.href ?? undefined,
       createdAt: toDate(rawTs),
-      commentsEnabled: data.commentsEnabled !== false,
+      commentsEnabled: postCommentsFlag(data),
       authorCommentsEnabled: commentsOn,
       complaint: data.complaint === true,
+      takeSuggestions: data.takeSuggestions === true,
       spice: typeof data.spice === 'number' ? data.spice : undefined,
       feedHidden: data.feedHidden === true,
+      visibility: visibilityOf(data),
       _timestamp: toTimestamp(rawTs),
     };
   };
@@ -436,14 +514,14 @@ export default function ProfileScreen() {
   // Load first page once uid is resolved
   useEffect(() => {
     if (!resolvedUid) return;
-    setLoading(true);
+    setPostsLoading(true);
     Promise.all([
       loadPage(resolvedUid, authorCommentsEnabled, null),
       loadProfileOnly(resolvedUid, authorCommentsEnabled),
     ])
       .then((lists) => setPosts(mergePosts(lists)))
       .catch(() => {})
-      .finally(() => setLoading(false));
+      .finally(() => setPostsLoading(false));
   }, [resolvedUid]);
 
   // Following: only between two public profiles, and only for someone who is not already a friend.
@@ -527,6 +605,13 @@ export default function ProfileScreen() {
     setPinnedIds(ids);
     try { await setDoc(doc(db, 'Profiles', me.uid), { pinnedPostIds: ids }, { merge: true }); } catch {}
   };
+  // A post that really went away (a held delete commits after I leave, lib/pendingUndo), off the
+  // pins as they are THEN, not as they were when I tapped Delete.
+  const pinnedRef = useRef(pinnedIds);
+  pinnedRef.current = pinnedIds;
+  const unpinGone = (postId: string) => {
+    if (pinnedRef.current.includes(postId)) void savePins(pinnedRef.current.filter((x) => x !== postId));
+  };
   const togglePin = (p: Post) => {
     selection();
     void savePins(pinnedIds.includes(p.id) ? pinnedIds.filter((x) => x !== p.id) : [...pinnedIds, p.id]);
@@ -572,46 +657,51 @@ export default function ProfileScreen() {
         post: p, postId: p.id, visibility: p.feedHidden ? 'profile' as const : 'feed' as const, url: null,
       }));
 
-  /** Take a complaint away from friends for good: its BeKin post goes, the record stays. */
+  /**
+   * Take a complaint away from friends: its BeKin post goes (comments with it), the record stays.
+   * No confirm: it turns into an Undo row, and only really happens when I leave (lib/pendingUndo).
+   */
   const hideComplaint = (c: ComplaintRow) => {
     if (!me) return;
-    Alert.alert('Hide from friends?', 'Nobody on BeKin will see it any more, and its comments here go with it. It stays on the Universal Complaint System.', [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Hide', style: 'destructive',
-        onPress: async () => {
-          warning();
-          try {
-            if (c.postId) await deleteDoc(doc(db, 'Posts', c.postId));
-            await updateDoc(doc(db, 'users', me.uid, 'complaints', c.id), { visibility: 'hidden', postId: null });
-            setPosts((prev) => prev.filter((x) => x.id !== c.postId));
-            if (c.postId && pinnedIds.includes(c.postId)) void savePins(pinnedIds.filter((x) => x !== c.postId));
-          } catch (e: any) {
-            Alert.alert('Error', e?.message ?? 'Could not hide it.');
-          }
-        },
+    const uid = me.uid;
+    selection();
+    schedulePending(`complaint:${c.id}`, {
+      label: `Hid ${quoteOf(c.title || c.content, 'complaint')} from friends`,
+      owner: undoOwner,
+      failTitle: 'Could not hide it',
+      commit: async () => {
+        // The post may already be gone (deleted from its ⋯): then there is nothing to delete, and
+        // deleting a missing post is refused by the rules, which would stop the record update.
+        if (c.postId && (await getDoc(doc(db, 'Posts', c.postId))).exists()) await deleteDoc(doc(db, 'Posts', c.postId));
+        await updateDoc(doc(db, 'users', uid, 'complaints', c.id), { visibility: 'hidden', postId: null });
+        setPosts((prev) => prev.filter((x) => x.id !== c.postId));
+        if (c.postId) unpinGone(c.postId);
       },
-    ]);
+    });
   };
 
   /** Delete a complaint everywhere: off the Universal Complaint System, and off BeKin. */
   const deleteComplaint = (c: ComplaintRow) => {
     if (!me) return;
-    Alert.alert('Delete this complaint?', "It comes off the Universal Complaint System and off BeKin. This can't be undone.", [
+    // Asks, then an Undo row until I leave (lib/pendingUndo).
+    Alert.alert('Delete this complaint?', 'It comes off the Universal Complaint System and off BeKin.', [
       { text: 'Cancel', style: 'cancel' },
       {
         text: 'Delete', style: 'destructive',
-        onPress: async () => {
+        onPress: () => {
           warning();
-          try {
-            await ucsDelete(c.id);
-            if (c.postId) {
-              setPosts((prev) => prev.filter((x) => x.id !== c.postId));
-              if (pinnedIds.includes(c.postId)) void savePins(pinnedIds.filter((x) => x !== c.postId));
-            }
-          } catch (e: any) {
-            Alert.alert("Couldn't delete it", e?.message ?? 'Try again in a moment.');
-          }
+          schedulePending(`complaint:${c.id}`, {
+            label: `Deleted ${quoteOf(c.title || c.content, 'complaint')}`,
+            owner: undoOwner,
+            failTitle: "Couldn't delete it",
+            commit: async () => {
+              await ucsDelete(c.id);
+              if (c.postId) {
+                setPosts((prev) => prev.filter((x) => x.id !== c.postId));
+                unpinGone(c.postId);
+              }
+            },
+          });
         },
       },
     ]);
@@ -683,7 +773,7 @@ export default function ProfileScreen() {
   // ── List CRUD ──
   const handleAddList = () => {
     const hasLists = lists.length > 0;
-    setEditingList({ id: '', title: '', items: [] });
+    setEditingList({ id: '', title: '', items: [], visibility: 'public' });
     setEditTitle(hasLists ? '' : 'Top Recommendations');
     setEditItems([{ text: '', link: '' }]);
   };
@@ -696,15 +786,19 @@ export default function ProfileScreen() {
 
   const handleDeleteList = (list: UserList) => {
     if (!me || !resolvedUid) return;
+    const uid = me.uid;
+    // Asks, then an Undo row until I leave (lib/pendingUndo).
     Alert.alert('Delete list?', `Remove "${list.title}"?`, [
       { text: 'Cancel', style: 'cancel' },
       {
         text: 'Delete', style: 'destructive',
-        onPress: async () => {
+        onPress: () => {
           warning();
-          try {
-            await deleteDoc(doc(db, 'Profiles', me.uid, 'lists', list.id));
-          } catch {}
+          schedulePending(`list:${uid}/${list.id}`, {
+            label: `Deleted ${quoteOf(list.title, 'list')}`,
+            owner: undoOwner,
+            commit: () => deleteDoc(doc(db, 'Profiles', uid, 'lists', list.id)),
+          });
         },
       },
     ]);
@@ -728,7 +822,7 @@ export default function ProfileScreen() {
       return;
     }
     const items = editItems
-      .filter((i) => i.text.trim())
+      .filter((i) => !i.removed && i.text.trim())
       .map((i) => {
         const link = (i.link || '').trim();
         return link ? { text: i.text.trim(), link } : { text: i.text.trim() };
@@ -750,6 +844,7 @@ export default function ProfileScreen() {
           items,
           order: maxOrder + 1,
           createdAt: Date.now(),
+          visibility: 'public',
         });
       }
       setEditingList(null);
@@ -782,13 +877,13 @@ export default function ProfileScreen() {
     setTimeout(() => editScrollRef.current?.scrollToEnd({ animated: true }), 150);
   };
 
+  // No confirm: an item with words turns into an Undo row in its place (nothing is saved until
+  // Save anyway); an empty one just goes.
   const removeEditItem = (index: number) => {
     const item = editItems[index];
     if (item?.text?.trim()) {
-      Alert.alert('Remove item?', `Delete "${item.text.trim()}"?`, [
-        { text: 'Cancel', style: 'cancel' },
-        { text: 'Delete', style: 'destructive', onPress: () => setEditItems((prev) => prev.filter((_, i) => i !== index)) },
-      ]);
+      selection();
+      setEditItems((prev) => prev.map((x, i) => (i === index ? { ...x, removed: true } : x)));
     } else {
       setEditItems((prev) => prev.filter((_, i) => i !== index));
     }
@@ -814,69 +909,23 @@ export default function ProfileScreen() {
   };
 
   // ── Post actions ──
-  const handleDeletePost = (p: Post) => {
-    Alert.alert('Delete post?', 'This cannot be undone.', [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Delete', style: 'destructive',
-        onPress: async () => {
-          warning();
-          try {
-            await deleteDoc(doc(db, 'Posts', p.id));
-            setPosts((prev) => prev.filter((x) => x.id !== p.id));
-            if (pinnedIds.includes(p.id)) void savePins(pinnedIds.filter((x) => x !== p.id));
-          } catch (e: any) {
-            Alert.alert('Error', e?.message ?? 'Could not delete post.');
-          }
-        },
-      },
-    ]);
-  };
 
-  const handleStartEdit = (p: Post) => {
-    setEditingPost(p);
-    setEditPostTitle(p.title || '');
-    setEditPostContent(p.content);
-    setEditPostUrl(p.url || '');
-  };
 
-  const handleSaveEdit = useCallback(async () => {
-    press();
-    if (!editingPost) return;
-    const content = editPostContent.trim();
-    if (!content) { Alert.alert('Content required'); return; }
-    const nextTitle = editPostTitle.trim();
-    const nextUrl = editPostUrl.trim();
-    // No-op when nothing changed, just dismiss (saves a Firestore write).
-    const currTitle = (editingPost.title || '').trim();
-    const currContent = (editingPost.content || '').trim();
-    const currUrl = (editingPost.url || '').trim();
-    if (content === currContent && nextTitle === currTitle && nextUrl === currUrl) {
-      setEditingPost(null);
-      return;
-    }
-    setEditPostSaving(true);
-    try {
-      const updates: any = { content, title: nextTitle };
-      updates.url = nextUrl;
-      await updateDoc(doc(db, 'Posts', editingPost.id), updates);
-      setPosts((prev) => prev.map((p) => p.id === editingPost.id
-        ? { ...p, content, title: updates.title, url: updates.url || undefined } : p));
-      setEditingPost(null);
-    } catch (e: any) {
-      Alert.alert('Error', e?.message ?? 'Could not save.');
-    } finally {
-      setEditPostSaving(false);
-    }
-  }, [editingPost, editPostTitle, editPostContent, editPostUrl]);
 
   const handleToggleComments = async (p: Post) => {
     selection();
-    const next = !(p.commentsEnabled !== false);
+    const next = await switchPostComments(p.id, commentsOnFor(p.commentsEnabled, authorCommentsEnabled));
+    if (next === null) return;
+    setPosts((prev) => prev.map((x) => x.id === p.id ? { ...x, commentsEnabled: next } : x));
+  };
+
+  // My own post: public, friends only, or only me. The server restamps who can read it after.
+  const handleSetVisibility = async (p: Post, next: PostVisibility) => {
+    selection();
     try {
-      await updateDoc(doc(db, 'Posts', p.id), { commentsEnabled: next });
-      setPosts((prev) => prev.map((x) => x.id === p.id ? { ...x, commentsEnabled: next } : x));
-    } catch {}
+      await setPostVisibility(p.id, next);
+      setPosts((prev) => prev.map((x) => x.id === p.id ? { ...x, visibility: next } : x));
+    } catch (e: any) { Alert.alert('Failed', e?.message ?? 'Try again.'); }
   };
 
   // ── Render helpers ──
@@ -886,7 +935,7 @@ export default function ProfileScreen() {
     if (!isOwnProfile && lists.length === 0) return null;
 
     return (
-      <View style={styles.section}>
+      <View style={styles.section} onLayout={(e) => { listSectionY.current = e.nativeEvent.layout.y; }}>
         <View style={styles.sectionHeader}>
           <Text style={[styles.sectionTitle, { color: colors.text }]}>Lists</Text>
           {isOwnProfile && (
@@ -906,6 +955,17 @@ export default function ProfileScreen() {
           const expanded = expandedListId === list.id;
           const visibleItems = expanded ? list.items : list.items.slice(0, LIST_LINES);
           const hasMore = list.items.length > LIST_LINES;
+          const heldList = resolvedUid ? pendingUndo.get(`list:${resolvedUid}/${list.id}`) : undefined;
+          if (heldList) {
+            return (
+              <UndoRow
+                key={list.id}
+                label={heldList.label}
+                onUndo={() => undoPending(`list:${resolvedUid}/${list.id}`)}
+                style={[styles.listCard, { borderColor: colors.border, backgroundColor: colors.inputBg, paddingVertical: 4 }]}
+              />
+            );
+          }
 
           return (
             <Pressable
@@ -922,6 +982,7 @@ export default function ProfileScreen() {
                 }
               }}
               onLongPress={() => { if (isOwnProfile) { tap(); handleEditList(list); } }}
+              onLayout={(e) => { listCardY.current[list.id] = e.nativeEvent.layout.y; }}
               style={[styles.listCard, { borderColor: colors.border, backgroundColor: colors.inputBg }]}
             >
               <View style={styles.listCardHeader}>
@@ -932,6 +993,8 @@ export default function ProfileScreen() {
                       <View style={{ flexDirection: 'row', gap: 4 }}>
                         <Pressable
                           onPress={(e) => { e.stopPropagation(); swapLists(listIndex, listIndex - 1); }}
+                          accessibilityRole="button"
+                          accessibilityLabel="Move list up"
                           hitSlop={8}
                           style={[styles.reorderBtn, { opacity: listIndex === 0 ? 0.2 : 1 }]}
                           disabled={listIndex === 0}
@@ -940,6 +1003,8 @@ export default function ProfileScreen() {
                         </Pressable>
                         <Pressable
                           onPress={(e) => { e.stopPropagation(); swapLists(listIndex, listIndex + 1); }}
+                          accessibilityRole="button"
+                          accessibilityLabel="Move list down"
                           hitSlop={8}
                           style={[styles.reorderBtn, { opacity: listIndex === lists.length - 1 ? 0.2 : 1 }]}
                           disabled={listIndex === lists.length - 1}
@@ -948,41 +1013,26 @@ export default function ProfileScreen() {
                         </Pressable>
                       </View>
                     )}
-                    <Pressable onPress={() => { tap(); setListMenuFor(list); }} hitSlop={10} style={{ padding: 4 }}>
+                    <Pressable onPress={() => { tap(); setListMenuFor(list); }} hitSlop={10} style={{ padding: 4 }} accessibilityRole="button" accessibilityLabel="List options">
                       <Text style={{ fontSize: 18, color: colors.subtle }}>⋯</Text>
                     </Pressable>
                   </View>
                 )}
               </View>
 
-              {visibleItems.map((item, i) => (
-                <View key={i} style={styles.listItemRow}>
-                  <Text style={[styles.listItemText, { color: colors.text }]} numberOfLines={0}>
-                    {list.style === 'numbers' ? `${i + 1}. ` : '• '}{item.text}
-                    {item.link ? (
-                      <>
-                        <Text style={{ color: colors.text }}>{' - '}</Text>
-                        <Text
-                          style={[styles.listItemLink, { color: colors.primary }]}
-                          onPress={() => Linking.openURL(
-                            /^https?:\/\//i.test(item.link!) ? item.link! : `https://${item.link}`
-                          )}
-                        >
-                          {item.link}
-                        </Text>
-                      </>
-                    ) : null}
-                  </Text>
-                </View>
-              ))}
+              {/* The same rows as a list inside a post (components/PostList), so a list looks
+                  the same wherever it shows. */}
+              <ListRows items={visibleItems} numbered={list.style === 'numbers'} />
 
               {hasMore && (
-                <Pressable onPress={() => setExpandedListId(expanded ? null : list.id)} hitSlop={6}>
-                  <Text style={[styles.expandBtn, { color: colors.primary }]}>
-                    {expanded ? 'Show less' : `Show all ${list.items.length}`}
-                  </Text>
-                </Pressable>
+                <ExpandButton
+                  label={expanded ? 'Show less' : `Show all ${list.items.length}`}
+                  onPress={() => setExpandedListId(expanded ? null : list.id)}
+                />
               )}
+
+              {/* Suggestions, private to the owner and the suggester (components/ListSuggestions). */}
+              {resolvedUid ? <ListSuggestions ownerUid={resolvedUid} listId={list.id} /> : null}
             </Pressable>
           );
         })}
@@ -991,14 +1041,25 @@ export default function ProfileScreen() {
   };
 
   const renderPost = (item: Post) => {
+              // Deleted while on this screen: its Undo row, in its place (lib/pendingUndo).
+              const held = pendingUndo.get(`post:${item.id}`);
+              if (held) {
+                return (
+                  <UndoRow
+                    label={held.label}
+                    onUndo={() => undoPending(`post:${item.id}`)}
+                    style={[styles.postContainer, { backgroundColor: colors.postBg, borderColor: colors.border, paddingVertical: 4 }]}
+                  />
+                );
+              }
               const commentsVisible =
-                item.commentsEnabled !== false && item.authorCommentsEnabled === true;
+                commentsOnFor(item.commentsEnabled, item.authorCommentsEnabled);
               return (
                 // The whole card opens the thread (inner pressables like the link and the menu
                 // dots still win their own taps); profile posts used to be static, which read
                 // as broken next to the tappable feed.
                 <Pressable
-                  onPress={() => { tap(); setSelectedPost(item); }}
+                  onPress={() => { tap(); setOpenOn('post'); setSelectedPost(item); }}
                   style={({ pressed }) => [
                     styles.postContainer,
                     { backgroundColor: colors.postBg, borderColor: colors.border },
@@ -1011,14 +1072,18 @@ export default function ProfileScreen() {
                         <Text style={[styles.postTitle, { color: colors.text }]} numberOfLines={2}>{item.title}</Text>
                       ) : null}
                     </View>
-                    {isOwnProfile && (
-                      <Pressable onPress={() => setMenuFor(item)} hitSlop={10} style={{ padding: 4 }}>
+                    {!!me && (
+                      <Pressable onPress={() => setMenuFor(item)} hitSlop={10} style={{ padding: 4 }} accessibilityRole="button" accessibilityLabel="Post options">
                         <Text style={{ fontSize: 18, color: colors.subtle }}>⋯</Text>
                       </Pressable>
                     )}
                   </View>
 
-                  {item.url ? (
+                  {parseListLink(item.url) ? (
+                    // A post that shares a list draws the list itself (PostList, under the words);
+                    // no link line (Brian, 2026-12-06).
+                    null
+                  ) : item.url ? (
                     <Pressable
                       onPress={() =>
                         Linking.openURL(
@@ -1033,23 +1098,35 @@ export default function ProfileScreen() {
                     </Pressable>
                   ) : null}
 
+                  {item.content ? (
                   <LinkifiedText
                     text={item.content}
                     style={[styles.postContent, { color: colors.text }]}
                     linkColor={colors.linkText}
                   />
+                  ) : null}
+                  <PostList
+                    url={item.url}
+                    authorUid={resolvedUid}
+                    postId={item.id}
+                    takeSuggestions={item.takeSuggestions}
+                    onCollapse={() => flatRef.current?.scrollToItem({ item, viewPosition: 0, animated: true })}
+                  />
 
                   <View style={styles.postFooter}>
                     {commentsVisible ? (
                       <Pressable
-                        onPress={() => setSelectedPost(item)}
+                        onPress={() => { setOpenOn('comments'); setSelectedPost(item); }}
                         hitSlop={8}
                         style={({ pressed }) => [styles.viewCommentsBtn, pressed && { opacity: 0.7 }]}
                       >
                         <Text style={[styles.viewCommentsTxt, { color: colors.primary }]}>View comments</Text>
                       </Pressable>
                     ) : <View />}
-                    <Text style={[styles.postDate, { color: colors.subtle }]}>{item.createdAt.toLocaleString()}</Text>
+                    <Text style={[styles.postDate, { color: colors.subtle }]}>
+                      {item.createdAt.toLocaleString()}
+                      {isOwnProfile ? ` · ${visibilityLabel(effectiveVisibility(item.visibility ?? 'friends', myProfile?.publicProfile === true))}` : ''}
+                    </Text>
                   </View>
                 </Pressable>
               );
@@ -1083,9 +1160,11 @@ export default function ProfileScreen() {
           );
         })}
         {pinnedPosts.length > PINS_SHOWN ? (
-          <Pressable onPress={() => { tap(); setPinsOpen((o) => !o); }} hitSlop={6} style={styles.section}>
-            <Text style={[styles.expandBtn, { color: colors.primary }]}>{pinsOpen ? 'Show less' : `See more (${pinnedPosts.length - PINS_SHOWN})`}</Text>
-          </Pressable>
+          <ExpandButton
+            label={pinsOpen ? 'Show less' : `Show all ${pinnedPosts.length}`}
+            onPress={() => setPinsOpen((o) => !o)}
+            style={{ marginHorizontal: 16 }}
+          />
         ) : null}
       </View>
     );
@@ -1099,7 +1178,14 @@ export default function ProfileScreen() {
     return (
       <View style={[styles.complaintsBlock, { backgroundColor: COMPLAINT_RED + '14', borderColor: COMPLAINT_RED + '55' }]}>
         <Text style={[styles.sectionTitle, { color: COMPLAINT_RED }]}>🌶️ Complaints</Text>
-        {shown.map((c) => (
+        {shown.map((c) => pendingUndo.get(`complaint:${c.id}`) ? (
+          <UndoRow
+            key={`c:${c.id}`}
+            label={pendingUndo.get(`complaint:${c.id}`)!.label}
+            onUndo={() => undoPending(`complaint:${c.id}`)}
+            style={[styles.complaintCard, { backgroundColor: colors.postBg, borderColor: COMPLAINT_RED + '66', paddingVertical: 4 }]}
+          />
+        ) : (
           <Pressable
             key={`c:${c.id}`}
             onPress={() => { if (c.post) { tap(); setSelectedPost(c.post); } }}
@@ -1124,9 +1210,11 @@ export default function ProfileScreen() {
           </Pressable>
         ))}
         {complaintRows.length > COMPLAINTS_SHOWN ? (
-          <Pressable onPress={() => { tap(); setComplaintsOpen((o) => !o); }} hitSlop={6}>
-            <Text style={[styles.expandBtn, { color: COMPLAINT_RED }]}>{complaintsOpen ? 'Show less' : `More (${complaintRows.length - COMPLAINTS_SHOWN})`}</Text>
-          </Pressable>
+          <ExpandButton
+            label={complaintsOpen ? 'Show less' : `Show all ${complaintRows.length}`}
+            onPress={() => setComplaintsOpen((o) => !o)}
+            color={COMPLAINT_RED}
+          />
         ) : null}
       </View>
     );
@@ -1273,7 +1361,7 @@ export default function ProfileScreen() {
         {/* Header */}
         <View style={[styles.header, { borderBottomColor: colors.border, backgroundColor: colors.headerBg }]}>
           {/* A profile opened straight from a link has nothing behind it. */}
-          <Pressable onPress={() => { tap(); if (router.canGoBack()) router.back(); else router.replace('/home'); }} hitSlop={12} style={styles.backBtn}>
+          <Pressable onPress={() => { tap(); if (router.canGoBack()) router.back(); else goTab('/home'); }} hitSlop={12} style={styles.backBtn} accessibilityRole="button" accessibilityLabel="Back">
             <Text style={[styles.backArrow, { color: colors.primary }]}>&#8249;</Text>
           </Pressable>
           <Text style={[styles.headerTitle, { color: colors.text }]} numberOfLines={1}>
@@ -1322,6 +1410,7 @@ export default function ProfileScreen() {
           </View>
         ) : (
           <FlatList
+            ref={flatRef}
             data={regularPosts.slice(0, postsShown)}
             keyExtractor={(item) => item.id}
             contentContainerStyle={[styles.list, { backgroundColor: colors.bg }]}
@@ -1336,27 +1425,24 @@ export default function ProfileScreen() {
             ListHeaderComponent={renderHeader()}
             ListEmptyComponent={
               <View style={{ alignItems: 'center', paddingVertical: 32, paddingHorizontal: 20 }}>
+                {postsLoading && online ? <ActivityIndicator color={colors.subtle} /> : (
                 <Text style={{ fontSize: 15, color: colors.subtle }}>
                   {online ? "No posts yet" : "Can't load posts. No internet connection."}
                 </Text>
+                )}
               </View>
             }
+            extraData={pendingUndo}
             renderItem={({ item }) => renderPost(item)}
             ListFooterComponent={
               <View>
                 {regularPosts.length > postsShown || hasMore ? (
-                  <Pressable
-                    onPress={() => { tap(); setPostsShown((n) => n + POSTS_SHOWN); if (hasMore) void loadMore(); }}
-                    disabled={loadingMore}
-                    style={({ pressed }) => [
-                      styles.loadMoreBtn,
-                      { backgroundColor: colors.primary },
-                      pressed && { opacity: 0.8 },
-                      loadingMore && { opacity: 0.6 },
-                    ]}
-                  >
-                    {loadingMore ? <ActivityIndicator color="#fff" /> : <Text style={styles.loadMoreTxt}>See more</Text>}
-                  </Pressable>
+                  <ExpandButton
+                    label="See more"
+                    loading={loadingMore}
+                    onPress={() => { setPostsShown((n) => n + POSTS_SHOWN); if (hasMore) void loadMore(); }}
+                    style={{ marginHorizontal: 16, marginBottom: 8 }}
+                  />
                 ) : null}
                 {renderComplaintsSection()}
               </View>
@@ -1373,7 +1459,7 @@ export default function ProfileScreen() {
         onRequestClose={() => setSelectedPost(null)}
       >
         {selectedPost && (
-          <PostComments post={selectedPost} onClose={() => setSelectedPost(null)} />
+          <PostComments post={selectedPost} openOn={openOn} onClose={() => setSelectedPost(null)} />
         )}
       </Modal>
 
@@ -1390,6 +1476,8 @@ export default function ProfileScreen() {
                 <Pressable
                   onPress={() => { tap(); Keyboard.dismiss(); setEditingList(null); }}
                   hitSlop={10}
+                  accessibilityRole="button"
+                  accessibilityLabel="Close"
                   style={styles.modalHeaderSideLeft}
                 >
                   <Text style={[styles.modalCloseTxt, { color: colors.subtle }]}>✕</Text>
@@ -1419,13 +1507,22 @@ export default function ProfileScreen() {
                   }
                 }}
               >
-                {editItems.map((item, i) => (
+                {editItems.map((item, i) => item.removed ? (
+                  <UndoRow
+                    key={i}
+                    label={`Removed ${quoteOf(item.text, 'item')}`}
+                    onUndo={() => setEditItems((prev) => prev.map((x, j) => (j === i ? { ...x, removed: false } : x)))}
+                    style={[styles.editItemRow, { borderBottomColor: colors.border, alignItems: 'center' }]}
+                  />
+                ) : (
                   <View key={i} style={[styles.editItemRow, { borderBottomColor: colors.border }]}>
                     {/* Reorder arrows */}
                     <View style={styles.reorderBtns}>
                       <Pressable
                         onPress={() => { if (i === 0) return; tap(); setEditItems((prev) => { const next = [...prev]; [next[i - 1], next[i]] = [next[i], next[i - 1]]; return next; }); }}
                         hitSlop={10}
+                        accessibilityRole="button"
+                        accessibilityLabel="Move item up"
                         style={[styles.reorderBtn, { opacity: i === 0 ? 0.2 : 1 }]}
                       >
                         <Text style={{ fontSize: 20, color: colors.subtle }}>▲</Text>
@@ -1433,6 +1530,8 @@ export default function ProfileScreen() {
                       <Pressable
                         onPress={() => { if (i === editItems.length - 1) return; tap(); setEditItems((prev) => { const next = [...prev]; [next[i], next[i + 1]] = [next[i + 1], next[i]]; return next; }); }}
                         hitSlop={10}
+                        accessibilityRole="button"
+                        accessibilityLabel="Move item down"
                         style={[styles.reorderBtn, { opacity: i === editItems.length - 1 ? 0.2 : 1 }]}
                       >
                         <Text style={{ fontSize: 20, color: colors.subtle }}>▼</Text>
@@ -1473,7 +1572,7 @@ export default function ProfileScreen() {
                         onBlur={() => { lastInputFocusedRef.current = false; }}
                       />
                     </View>
-                    <Pressable onPress={() => removeEditItem(i)} hitSlop={8} style={styles.removeItemBtn}>
+                    <Pressable onPress={() => removeEditItem(i)} hitSlop={8} style={styles.removeItemBtn} accessibilityRole="button" accessibilityLabel="Remove item">
                       <Text style={{ color: colors.error, fontWeight: '700', fontSize: 18 }}>x</Text>
                     </Pressable>
                   </View>
@@ -1508,30 +1607,29 @@ export default function ProfileScreen() {
           </View>
       </Modal>
 
-      {/* Post menu modal */}
-      <Modal visible={!!menuFor} animationType="fade" transparent onRequestClose={() => setMenuFor(null)}>
-        <Pressable style={[styles.menuBackdrop, { backgroundColor: colors.backdrop }]} onPress={() => { tap(); setMenuFor(null); }}>
-          <Pressable style={[styles.menuSheet, { backgroundColor: colors.card }]} onPress={(e) => e.stopPropagation()}>
-            <Pressable style={styles.menuRow} onPress={() => { const p = menuFor; setMenuFor(null); if (p) handleStartEdit(p); }}>
-              <Text style={[styles.menuText, { color: colors.text }]}>Edit post</Text>
-            </Pressable>
-            <Pressable style={styles.menuRow} onPress={() => { const p = menuFor; setMenuFor(null); if (p) togglePin(p); }}>
-              <Text style={[styles.menuText, { color: colors.text }]}>{menuFor && pinnedIds.includes(menuFor.id) ? 'Unpin from profile' : 'Pin to profile'}</Text>
-            </Pressable>
-            <Pressable style={styles.menuRow} onPress={() => { const p = menuFor; setMenuFor(null); if (p) handleDeletePost(p); }}>
-              <Text style={[styles.menuText, { color: colors.error }]}>Delete post</Text>
-            </Pressable>
-            {authorCommentsEnabled && (
-              <Pressable style={styles.menuRow} onPress={() => { if (menuFor) handleToggleComments(menuFor); setMenuFor(null); }}>
-                <Text style={[styles.menuText, { color: colors.text }]}>{menuFor?.commentsEnabled !== false ? 'Turn off comments' : 'Turn on comments'}</Text>
-              </Pressable>
-            )}
-            <Pressable style={[styles.menuRow, { borderTopWidth: 1, borderTopColor: colors.border }]} onPress={() => { tap(); setMenuFor(null); }}>
-              <Text style={[styles.menuText, { color: colors.subtle }]}>Cancel</Text>
-            </Pressable>
-          </Pressable>
-        </Pressable>
-      </Modal>
+      {/* A post's ⋯: the same rows on every screen (components/PostMenu), on anyone's profile. */}
+      {(() => {
+        const p = menuFor;
+        const actPost = p ? { id: p.id, authorUid: resolvedUid || '', authorName: displayName || resolvedUsername || null, title: p.title, content: p.content, url: p.url } : null;
+        return (
+          <PostMenu
+            visible={!!p}
+            onClose={() => setMenuFor(null)}
+            mine={isOwnProfile}
+            onShare={actPost && p?.visibility !== 'me' ? () => { sharePost(actPost); } : undefined}
+            onEdit={p ? () => setEditingPost(p) : undefined}
+            pin={p ? { label: pinnedIds.includes(p.id) ? 'Unpin from profile' : 'Pin to profile', onPress: () => togglePin(p) } : undefined}
+            comments={p ? { label: commentsRowLabel(commentsOnFor(p.commentsEnabled, authorCommentsEnabled)), onPress: () => handleToggleComments(p) } : undefined}
+            visibility={p && !p.complaint ? { current: p.visibility ?? 'friends', isPublicAuthor: myProfile?.publicProfile === true, onPick: (v) => handleSetVisibility(p, v) } : undefined}
+            onDelete={actPost ? () => deletePost(actPost, undoOwner, () => {
+              setPosts((prev) => prev.filter((x) => x.id !== actPost.id));
+              unpinGone(actPost.id);
+            }) : undefined}
+            onReport={actPost ? () => reportPost(actPost) : undefined}
+            onBlock={actPost && resolvedUid ? () => blockAuthor(actPost) : undefined}
+          />
+        );
+      })()}
 
       {/* Complaint menu modal (own profile) */}
       <Modal visible={!!complaintMenuFor} animationType="fade" transparent onRequestClose={() => setComplaintMenuFor(null)}>
@@ -1542,6 +1640,9 @@ export default function ProfileScreen() {
                 <Text style={[styles.menuText, { color: colors.error }]}>Hide from friends</Text>
               </Pressable>
             ) : null}
+            {/* No Only me / Friends only / Public here: a complaint's reach was picked in the
+                complaint panel (profile, feeds, hidden), and "Hide from friends" above is the one
+                way to pull it back. Two controls for one thing would fight. */}
             {complaintMenuFor?.url ? (
               <Pressable style={styles.menuRow} onPress={() => { const c = complaintMenuFor; setComplaintMenuFor(null); if (c?.url) Linking.openURL(c.url); }}>
                 <Text style={[styles.menuText, { color: colors.text }]}>Open on the Universal Complaint System</Text>
@@ -1557,12 +1658,24 @@ export default function ProfileScreen() {
         </Pressable>
       </Modal>
 
+      {/* A list opened from a list link: the whole list in a card over the profile. */}
+      <ListViewModal list={viewList} onClose={() => setViewList(null)} />
+
       {/* List menu modal */}
       <Modal visible={!!listMenuFor} animationType="fade" transparent onRequestClose={() => setListMenuFor(null)}>
         <Pressable style={[styles.menuBackdrop, { backgroundColor: colors.backdrop }]} onPress={() => { tap(); setListMenuFor(null); }}>
           <Pressable style={[styles.menuSheet, { backgroundColor: colors.card }]} onPress={(e) => e.stopPropagation()}>
             <Pressable style={styles.menuRow} onPress={() => { const l = listMenuFor; setListMenuFor(null); if (l) handleEditList(l); }}>
               <Text style={[styles.menuText, { color: colors.text }]}>Edit list</Text>
+            </Pressable>
+            {/* Opens New Post with this list as its link (app/create-post.tsx). */}
+            <Pressable style={styles.menuRow} onPress={() => {
+              const l = listMenuFor;
+              tap();
+              setListMenuFor(null);
+              if (l) router.push({ pathname: '/create-post', params: { listId: l.id, listTitle: l.title } });
+            }}>
+              <Text style={[styles.menuText, { color: colors.text }]}>Post list</Text>
             </Pressable>
             <Pressable style={styles.menuRow} onPress={async () => {
               const l = listMenuFor;
@@ -1572,12 +1685,38 @@ export default function ProfileScreen() {
               setListMenuFor(null);
               try {
                 await setDoc(doc(db, 'Profiles', me.uid, 'lists', l.id), { style: newStyle }, { merge: true });
-              } catch {}
+              } catch {
+                Alert.alert("That didn't save", 'Check your connection and try again.');
+              }
             }}>
               <Text style={[styles.menuText, { color: colors.text }]}>
                 Switch to {listMenuFor?.style === 'numbers' ? 'bullets' : 'numbers'}
               </Text>
             </Pressable>
+            {/* Who sees this list (lib/listVisibility); same rows as a post's ⋯. */}
+            {listMenuFor ? (
+              <View style={{ paddingHorizontal: 16 }}>
+              <VisibilityMenuRows
+                heading="Who sees this list"
+                current={listMenuFor.visibility}
+                isPublicAuthor={myProfile?.publicProfile === true}
+                onPick={(next) => {
+                  const l = listMenuFor;
+                  selection();
+                  setListMenuFor(null);
+                  if (!me || !l) return;
+                  setLists((prev) => prev.map((x) => (x.id === l.id ? { ...x, visibility: next } : x)));
+                  setListVisibility(me.uid, l.id, next).catch(() => {
+                    setLists((prev) => prev.map((x) => (x.id === l.id ? { ...x, visibility: l.visibility } : x)));
+                    Alert.alert("That didn't save", 'Check your connection and try again.');
+                  });
+                }}
+                textColor={colors.text}
+                subtleColor={colors.subtle}
+                accentColor={colors.primary}
+              />
+              </View>
+            ) : null}
             <Pressable style={styles.menuRow} onPress={() => { const l = listMenuFor; setListMenuFor(null); if (l) handleDeleteList(l); }}>
               <Text style={[styles.menuText, { color: colors.error }]}>Delete list</Text>
             </Pressable>
@@ -1588,73 +1727,11 @@ export default function ProfileScreen() {
         </Pressable>
       </Modal>
 
-      {/* Edit post modal */}
-      {/* Edit Post Modal. Cancel/Save live in a HEADER row so they are always visible above the
-          keyboard (the old bottom action row disappeared behind it, leaving no way out), and the
-          iOS accessory bar adds a Done key to dismiss the keyboard itself. */}
-      <Modal visible={!!editingPost} animationType="slide" transparent onRequestClose={() => setEditingPost(null)}>
-        <KeyboardAvoidingView
-          style={[styles.modalBackdrop, { backgroundColor: colors.backdrop }]}
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-        >
-          <View style={[styles.modalCard, { backgroundColor: colors.card }]}>
-            <View style={styles.editPostHeaderRow}>
-              <Pressable onPress={() => { tap(); Keyboard.dismiss(); setEditingPost(null); }} hitSlop={8} style={styles.editPostHeaderBtn}>
-                <Text style={[styles.modalCancelTxt, { color: colors.subtle }]}>Cancel</Text>
-              </Pressable>
-              <Text style={[styles.modalTitle, { color: colors.text, marginBottom: 0 }]}>Edit Post</Text>
-              <Pressable onPress={handleSaveEdit} disabled={editPostSaving} hitSlop={8} style={[styles.editPostHeaderBtn, styles.editPostHeaderBtnRight]}>
-                <Text style={[styles.editPostSaveTxt, { color: colors.primary }, editPostSaving && { opacity: 0.6 }]}>
-                  {editPostSaving ? 'Saving…' : 'Save'}
-                </Text>
-              </Pressable>
-            </View>
-            <TextInput
-              style={[styles.modalInput, { marginBottom: 10, borderColor: colors.border, color: colors.text, backgroundColor: colors.inputBg }]}
-              placeholder="Title (optional)"
-              placeholderTextColor={colors.subtle}
-              value={editPostTitle}
-              onChangeText={setEditPostTitle}
-              maxLength={200}
-            />
-            <TextInput
-              style={[styles.modalInput, { minHeight: 120, maxHeight: 260, textAlignVertical: 'top', marginBottom: 10, borderColor: colors.border, color: colors.text, backgroundColor: colors.inputBg }]}
-              placeholder="What's on your mind?"
-              placeholderTextColor={colors.subtle}
-              value={editPostContent}
-              onChangeText={setEditPostContent}
-              multiline
-              // Same ceiling as create-post (~10k chars): the old 2000 cap could block edits to
-              // long posts that were perfectly legal to write.
-              maxLength={10000}
-            />
-            <TextInput
-              style={[styles.modalInput, { borderColor: colors.border, color: colors.text, backgroundColor: colors.inputBg }]}
-              placeholder="Link (optional)"
-              placeholderTextColor={colors.subtle}
-              value={editPostUrl}
-              onChangeText={setEditPostUrl}
-              autoCapitalize="none"
-              keyboardType="url"
-              maxLength={500}
-            />
-            {/* Dismiss-keyboard icon, in flow so it never overlaps an input (the card is centered,
-                not keyboard-flush). Replaces the iOS InputAccessoryView Done bar, which renders
-                blank on the new architecture. */}
-            {kbVisible && (
-              <Pressable
-                onPress={() => { tap(); Keyboard.dismiss(); }}
-                hitSlop={12}
-                style={styles.kbDismissBtn}
-                accessibilityRole="button"
-                accessibilityLabel="Dismiss keyboard"
-              >
-                <MaterialCommunityIcons name="keyboard-close-outline" size={26} color={colors.subtle} />
-              </Pressable>
-            )}
-          </View>
-        </KeyboardAvoidingView>
-      </Modal>
+      <EditPostModal
+        post={editingPost}
+        onClose={() => setEditingPost(null)}
+        onSaved={(id, next) => setPosts((prev) => prev.map((x) => (x.id === id ? { ...x, ...next } : x)))}
+      />
     </>
   );
 }
@@ -1844,22 +1921,6 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     fontSize: 13,
   },
-  listItemRow: {
-    paddingVertical: 4,
-  },
-  listItemText: {
-    fontSize: 14,
-    flexWrap: 'wrap',
-  },
-  listItemLink: {
-    fontSize: 13,
-    textDecorationLine: 'underline',
-  },
-  expandBtn: {
-    fontWeight: '600',
-    fontSize: 13,
-    marginTop: 6,
-  },
 
   // ── Posts ──
   list: { paddingBottom: 40 },
@@ -1884,14 +1945,6 @@ const styles = StyleSheet.create({
   viewCommentsBtn: { paddingVertical: 2 },
   viewCommentsTxt: { fontSize: 13, fontWeight: '600' },
 
-  loadMoreBtn: {
-    borderRadius: 12,
-    paddingVertical: 12,
-    marginHorizontal: 32,
-    marginVertical: 16,
-    alignItems: 'center',
-  },
-  loadMoreTxt: { color: '#fff', fontWeight: '700', fontSize: 15 },
   endTxt: { textAlign: 'center', fontSize: 13, paddingVertical: 20 },
 
   // ── List editor modal ──

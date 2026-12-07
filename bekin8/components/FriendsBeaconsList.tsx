@@ -1,7 +1,7 @@
 // components/FriendsBeaconsList.tsx
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getMillis } from '../lib/millis';
-import { View, Text, Pressable, ScrollView, StyleSheet, NativeSyntheticEvent, NativeScrollEvent } from 'react-native';
+import { View, Text, Pressable, ScrollView, StyleSheet, AppState, NativeSyntheticEvent, NativeScrollEvent } from 'react-native';
 import { useTheme } from '../providers/ThemeProvider';
 import { useOnline } from '../providers/NetworkProvider';
 import { auth, db } from '../firebase.config';
@@ -20,7 +20,8 @@ import { useUnreadCount } from '../lib/chatRead';
 import { tap } from '../utils/haptics';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
-import { beaconStillLive, formatTimeHHmmDisplay } from '../lib/beaconTime';
+import { beaconExpiry, beaconStillLive, formatTimeHHmmDisplay } from '../lib/beaconTime';
+import { inOwnerZone, ownerDay, ownerZoneLabel } from '../lib/beaconTz';
 import ExampleBeaconCard from './tutorial/ExampleBeaconCard';
 import type { ThemeColors } from './ui/colors';
 
@@ -42,6 +43,10 @@ export type FriendBeacon = {
   rallyOwnerName?: string | null;
   /** Group scheduling: the owner is letting friends vote on the time (lib/timePoll). */
   timeVoteOpen?: boolean;
+  /** For a viewer in another time zone (lib/beaconTz): the owner's calendar day, and their zone
+   *  ("CST") to show after the time. Unset in the owner's zone. */
+  day?: Date;
+  zone?: string;
 };
 
 type Props = {
@@ -89,11 +94,12 @@ async function fetchProfileNames(uids: string[]): Promise<Record<string, string>
 
   await Promise.all(
     chunks.map(async (ids) => {
-      const reads = ids.map((uid) => getDoc(doc(db, "Profiles", uid)));
+      // One profile I can't read (an owner who isn't my friend) must not lose the others' names.
+      const reads = ids.map((uid) => getDoc(doc(db, "Profiles", uid)).catch(() => null));
       const snaps = await Promise.all(reads);
       snaps.forEach((snap, idx) => {
         const uid = ids[idx];
-        if (!snap.exists()) return;
+        if (!snap || !snap.exists()) return;
         const d: any = snap.data() || {};
         const display = typeof d.displayName === "string" ? d.displayName.trim() : "";
         const uname   = typeof d.username === "string" ? d.username.trim() : "";
@@ -129,8 +135,10 @@ const FriendBeaconItem = React.memo(function FriendBeaconItem({
   tc,
 }: FriendBeaconItemProps) {
   // "Today" styling also covers last night's beacon during its after-midnight grace hours.
-  const isToday = sameDay(beacon.startAt, new Date()) || beacon.startAt.getTime() < startOfDay(new Date()).getTime();
-  const timeLabel = formatTimeHHmmDisplay(beacon.timeHHmm);
+  const day = beacon.day ?? beacon.startAt;
+  const isToday = sameDay(day, new Date()) || day.getTime() < startOfDay(new Date()).getTime();
+  const clock = formatTimeHHmmDisplay(beacon.timeHHmm);
+  const timeLabel = clock && beacon.zone ? `${clock} ${beacon.zone}` : clock;
   // RSVP / Rally right from the tile, always aimed at the ORIGINAL beacon (a rally tile's rallyOf).
   const ogId = beacon.rallyOf || beacon.id;
   const ogOwnerUid = beacon.rallyOf ? beacon.rallyOwnerUid || '' : beacon.ownerUid;
@@ -179,7 +187,7 @@ const FriendBeaconItem = React.memo(function FriendBeaconItem({
           <Text style={[styles.beaconWhen, styles.voteWhen]} numberOfLines={1}>🗓 Time TBD · tap to share availability</Text>
         ) : (
           <Text style={styles.beaconWhen} numberOfLines={1}>
-            {dayLabel(beacon.startAt)}, {shortDate(beacon.startAt)}
+            {dayLabel(day)}, {shortDate(day)}
             {timeLabel ? ` · ${timeLabel}` : ''}
           </Text>
         )}
@@ -412,7 +420,7 @@ export default function FriendsBeaconsList({ onSelect, showExampleWhenEmpty = fa
       // Hide expired beacons. A beacon lit last night stays until its expiry (4am the next
       // morning), so a past start day alone no longer hides it.
       if (!beaconStillLive(stMillis, getMillis(data?.expiresAt))) return;
-      if (stMillis < todayStart.getTime() && !data?.active) return;
+      if (stMillis < cutoff && !data?.active) return;
 
       const ownerUid = String(data.ownerUid ?? '');
       if (!ownerUid || (meUid && ownerUid === meUid)) return; // never show my own
@@ -477,6 +485,7 @@ export default function FriendsBeaconsList({ onSelect, showExampleWhenEmpty = fa
         message: msg,
         timeHHmm,
         timeVoteOpen: data?.timePoll?.status === 'open',
+        ...(inOwnerZone(stMillis) ? {} : { day: ownerDay(stMillis), zone: ownerZoneLabel(stMillis, data?.tz) }),
         rallyOf: typeof data?.rallyOf === 'string' && data.rallyOf ? data.rallyOf : null,
         rallyOwnerUid: typeof data?.rallyOwnerUid === 'string' ? data.rallyOwnerUid : null,
         rallyOwnerName: typeof data?.rallyOwnerName === 'string' ? data.rallyOwnerName : null,
@@ -539,7 +548,9 @@ export default function FriendsBeaconsList({ onSelect, showExampleWhenEmpty = fa
                 groupMembersCacheRef.current[gid] = new Set<string>();
               }
             } catch {
-              groupMembersCacheRef.current[gid] = new Set<string>();
+              // Couldn't be read (a weak connection): NOT "I'm not in it". null = try again when
+              // the app next comes to the front; an empty set here hid the beacon until a restart.
+              groupMembersCacheRef.current[gid] = null;
             } finally {
               groupFetchInFlightRef.current.delete(gid);
             }
@@ -645,6 +656,36 @@ export default function FriendsBeaconsList({ onSelect, showExampleWhenEmpty = fa
     }
     return beacons.length > visibleRows;
   }, [beacons.length, firstCardH, containerH, headerH]);
+  // A beacon ending (4am) changes no document, so no snapshot arrives to take its tile down, and
+  // Home stays mounted for as long as the app is in memory: someone who looked at a beacon last
+  // night and reopened the app the next day still saw it, RSVP button and all. Re-filter when the
+  // app comes back to the front and at the moment the soonest beacon on screen ends.
+  const computeRef = useRef(computeAndSet);
+  computeRef.current = computeAndSet;
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state !== 'active' || !mountedRef.current) return;
+      // Group lookups that failed last time get another go.
+      const cache = groupMembersCacheRef.current;
+      for (const gid of Object.keys(cache)) if (cache[gid] === null) delete cache[gid];
+      computeRef.current();
+    });
+    return () => sub.remove();
+  }, []);
+  useEffect(() => {
+    if (!beacons.length) return;
+    let soonest = Infinity;
+    for (const b of beacons) {
+      const end = getMillis(docStoreRef.current.get(b.id)?.expiresAt) || beaconExpiry(b.startAt).getTime();
+      if (end < soonest) soonest = end;
+    }
+    if (!Number.isFinite(soonest)) return;
+    // Capped: setTimeout's delay is 32-bit, and a beacon days out just re-arms.
+    const wait = Math.min(Math.max(soonest - Date.now() + 1000, 1000), 24 * 3_600_000);
+    const t = setTimeout(() => { if (mountedRef.current) computeRef.current(); }, wait);
+    return () => clearTimeout(t);
+  }, [beacons]);
+
   // Friend set changed (first load, new friend, unfriend): re-filter the beacons already in the store.
   useEffect(() => {
     if (mountedRef.current) computeAndSet();

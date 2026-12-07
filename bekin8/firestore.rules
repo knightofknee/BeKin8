@@ -102,6 +102,19 @@ service cloud.firestore {
       match /silencedPosts/{postId} {
         allow read, create, update, delete: if request.auth != null && request.auth.uid == userId;
       }
+      // Beacon chats this person muted (lib/beaconMute.ts); the chat push skips them.
+      match /mutedBeacons/{beaconId} {
+        allow read, create, update, delete: if request.auth != null && request.auth.uid == userId;
+      }
+      // Search's swipes: posts this person liked (the server counts these onto the post, see
+      // onPostLikeWritten in functions/src/search.ts) and posts they hid from their own Search.
+      // Both are the owner's private lists.
+      match /likedPosts/{postId} {
+        allow read, create, update, delete: if request.auth != null && request.auth.uid == userId;
+      }
+      match /hiddenPosts/{postId} {
+        allow read, create, update, delete: if request.auth != null && request.auth.uid == userId;
+      }
       // "Your friend joined / accepted" notices (functions/src/friendNotice.ts writes them with the
       // Admin SDK). The owner reads them to show the celebration and deletes them once shown.
       match /friendNotices/{friendUid} {
@@ -238,8 +251,7 @@ service cloud.firestore {
       function inAudience() {
         return authed()
                && (resource.data.ownerUid == request.auth.uid
-                   || (resource.data.audienceUids is list
-                       && request.auth.uid in resource.data.audienceUids));
+                   || request.auth.uid in resource.data.audienceUids);
       }
       function isAllowed()  {
         return authed()
@@ -250,9 +262,11 @@ service cloud.firestore {
         return (resource.data.inUids is list) ? resource.data.inUids : [];
       }
 
-      // TRANSITIONAL-AUDIENCE (Beacons): old builds list beacons with where('ownerUid','in',[...]),
-      // which cannot prove inAudience(). Drop `|| authed()` at step 2 to enforce.
-      allow read: if inAudience() || authed();
+      // Strict since 2026-12-06 (every active install was on 1.2.29+): audience or owner only.
+      // The second branch lets me watch one of my own ids before it exists (lib/rsvp's rally
+      // beacon is `${me}_rally_${og}`); a missing doc has no ownerUid to check.
+      allow read: if inAudience()
+                  || (authed() && resource == null && beaconId.matches(request.auth.uid + '_.*'));
       // audienceUids is Admin-SDK territory: a client may not ship one on create, and may not touch
       // it on update (the owner branch below pins it). Otherwise an author could publish a beacon
       // naming the whole user base as its audience. Version-independent, enforced NOW.
@@ -314,12 +328,9 @@ service cloud.firestore {
           return !('audienceUids' in request.resource.data)
                  || request.resource.data.audienceUids == parentBeacon().audienceUids;
         }
-        // TRANSITIONAL-AUDIENCE (ChatMessages): old builds open a beacon's chat with a plain
-        // orderBy/limit query carrying no audience filter. Drop `|| request.auth != null` at step 2.
-        allow read: if (request.auth != null
-                        && resource.data.audienceUids is list
-                        && request.auth.uid in resource.data.audienceUids)
-                    || request.auth != null;
+        // Strict since 2026-12-06: every client query filters array-contains on audienceUids.
+        allow read: if request.auth != null
+                    && request.auth.uid in resource.data.audienceUids;
         // Identity is pinned to the caller. Without this, `create: if request.auth != null` let any
         // signed-in user (beacon reads are open, so every beacon id is enumerable) write into a
         // stranger's chatroom with authorUid/authorName set to a third party. Two distinct forgeries
@@ -471,12 +482,77 @@ service cloud.firestore {
         // so the same parent is fetched once per request rather than once per list.
         // TRANSITIONAL-AUDIENCE (Profiles/lists): drop the trailing `|| request.auth != null` at
         // step 2 to enforce.
+        // visibility (lib/listVisibility): 'public', 'friends' or 'me' (onProfileListWritten fills
+        // in 'public' when a list is saved without it). Only me: the owner. Friends only: the
+        // owner's audience. Public: the audience, plus anyone while the profile is public.
+        // 1.2.31+ asks with where('visibility','in',...), which proves this.
+        // TRANSITIONAL-AUDIENCE (Profiles/lists): 1.2.30 and older read a profile's lists with no
+        // filter; drop the trailing `|| request.auth != null` once they have updated.
         allow read: if request.auth != null
                     && (request.auth.uid == userId
-                        || request.auth.uid in
-                           get(/databases/$(database)/documents/Profiles/$(userId)).data.audienceUids
+                        || (resource.data.visibility in ['public', 'friends']
+                            && request.auth.uid in
+                               get(/databases/$(database)/documents/Profiles/$(userId)).data.audienceUids)
+                        || (resource.data.visibility == 'public'
+                            && get(/databases/$(database)/documents/Profiles/$(userId)).data.get('publicProfile', false) == true)
                         || request.auth != null);
-        allow create, update, delete: if request.auth != null && request.auth.uid == userId;
+        allow create, update: if request.auth != null && request.auth.uid == userId
+                              && (!('visibility' in request.resource.data)
+                                  || request.resource.data.visibility in ['public', 'friends', 'me']);
+        allow delete: if request.auth != null && request.auth.uid == userId;
+
+        // Suggestions for this list (lib/listSuggestions.ts). The doc id is the suggester, so one
+        // each. Private (made from the profile) ones are seen by the owner and the suggester only;
+        // public ones (made on a post that takes suggestions) by anyone signed in, who may +1 them.
+        match /suggestions/{sid} {
+          function signedIn() { return request.auth != null; }
+          function listOwner() { return request.auth.uid == userId; }
+          // Only someone the list is for may suggest on it: never an Only me list; a Friends only
+          // list for the owner's audience; a Public one also for anyone while the profile is public.
+          function listViewable() {
+            let prof = get(/databases/$(database)/documents/Profiles/$(userId)).data;
+            let vis = get(/databases/$(database)/documents/Profiles/$(userId)/lists/$(listId)).data.get('visibility', 'public');
+            return vis != 'me'
+                && (request.auth.uid in prof.get('audienceUids', [])
+                    || (vis != 'friends' && prof.get('publicProfile', false) == true));
+          }
+          function suggestionFields() {
+            return ['uid', 'name', 'text', 'link', 'status', 'votes', 'public', 'postId', 'createdAt'];
+          }
+          function validSuggestion() {
+            let d = request.resource.data;
+            return d.keys().hasOnly(suggestionFields())
+                && d.uid == sid
+                && d.status == 'open'
+                && d.votes == []
+                && d.text is string && d.text.size() > 0 && d.text.size() <= 120
+                && d.name is string && d.name.size() <= 60
+                && d.link is string && d.link.size() <= 300
+                && d.public is bool
+                && d.postId is string
+                && d.createdAt == request.time;
+          }
+          // A vote adds or removes ONLY the voter's own uid, and touches nothing else.
+          function voteOnly() {
+            let after = request.resource.data.votes.toSet();
+            let before = resource.data.votes.toSet();
+            return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['votes'])
+                && after.difference(before).hasOnly([request.auth.uid])
+                && before.difference(after).hasOnly([request.auth.uid]);
+          }
+          allow read: if signedIn() && (listOwner() || request.auth.uid == sid || resource.data.public == true);
+          allow create: if signedIn() && request.auth.uid == sid && !listOwner() && validSuggestion() && listViewable();
+          allow update: if signedIn() && (
+            (listOwner()
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'decidedAt'])
+              && (request.resource.data.status in ['added', 'dismissed']
+                  // undo of a dismiss (back to open, nothing else changes)
+                  || (request.resource.data.status == 'open' && resource.data.status == 'dismissed')))
+            || (request.auth.uid == sid && !listOwner() && validSuggestion() && listViewable())
+            || (request.auth.uid != sid && resource.data.public == true && voteOnly())
+          );
+          allow delete: if signedIn() && (listOwner() || request.auth.uid == sid);
+        }
       }
     }
 
@@ -512,13 +588,13 @@ service cloud.firestore {
       // profileAudienceUids: a "my profile only" post (feedHidden) keeps friends OUT of
       // audienceUids, so no build's feed query returns it, and lists them here instead. Only the
       // profile screen queries this field (functions/src/audience.ts postAudienceFields).
+      // No `is list` guards here: a query's array-contains filter proves `uid in field`, but not
+      // `field is list`, and with the guard every audience query is refused (found 2026-12-06).
       function inAudience() {
         return authed()
                && (resource.data.author == request.auth.uid
-                   || (resource.data.audienceUids is list
-                       && request.auth.uid in resource.data.audienceUids)
-                   || (resource.data.get('profileAudienceUids', []) is list
-                       && request.auth.uid in resource.data.get('profileAudienceUids', [])));
+                   || request.auth.uid in resource.data.audienceUids
+                   || request.auth.uid in resource.data.get('profileAudienceUids', []));
       }
 
       // topScore / searchTokens (server-only, see the create rule): "absent, or equal to what is
@@ -529,12 +605,20 @@ service cloud.firestore {
                || request.resource.data[field] == resource.data.get(field, null);
       }
 
-      // TRANSITIONAL-AUDIENCE (Posts): old builds page the feed with where('author','in',[...]),
-      // which cannot prove inAudience(). Drop `|| authed()` at step 2 to enforce.
+      // visibility: the one audience field an author DOES write: 'public', 'friends' or 'me'. The
+      // server reads it when it stamps `public` and the audience lists (audience.ts). 'public' only
+      // takes effect while the author's profile is public, and the other two only narrow who sees
+      // the post, so the author may set it freely. No field at all means friends.
+      function visibilityOk() {
+        return !('visibility' in request.resource.data)
+               || request.resource.data.visibility in ['public', 'friends', 'me'];
+      }
+
+      // Strict since 2026-12-06: audience, or a public post.
       // PUBLIC POSTS: `public` is stamped by the server (functions/src/audience.ts) on every post of
       // an author whose profile is public. The Search tab's where('public','==',true) query proves
       // this branch, so it keeps working when the transitional `|| authed()` is dropped.
-      allow read: if inAudience() || authed()
+      allow read: if inAudience()
                   || (authed() && resource.data.get('public', false) == true);
       // Pinning `author` to the caller is what makes attribution trustworthy. This was previously
       // unenforceable no matter what was written here: the catch-all's blanket
@@ -563,7 +647,10 @@ service cloud.firestore {
                     // author who could write them could pin a post to the top or make it match
                     // words it does not contain.
                     && !('topScore' in request.resource.data)
-                    && !('searchTokens' in request.resource.data);
+                    && !('searchTokens' in request.resource.data)
+                    // likeCount: kept by the server from people's likes (functions/src/search.ts).
+                    && !('likeCount' in request.resource.data)
+                    && visibilityOk();
       // Posts had NO update/delete rule of their own and leaned on the catch-all's author guard.
       // With the catch-all closed they need explicit ones. `author` is pinned on update so an edit
       // cannot reassign a post to somebody else.
@@ -571,14 +658,16 @@ service cloud.firestore {
       // not reached yet, where the field is absent on both sides.
       allow update: if isAuthor()
                     && request.resource.data.author == resource.data.author
-                    && !request.resource.data.diff(resource.data).changedKeys().hasAny(['audienceUids', 'profileAudienceUids', 'public', 'commentCount'])
+                    && !request.resource.data.diff(resource.data).changedKeys().hasAny(['audienceUids', 'profileAudienceUids', 'public', 'commentCount', 'likeCount'])
                     // changedKeys ignores a key being ADDED: these are absent until the server
                     // stamps them, so an author could otherwise add a forged count or `public`.
                     && searchFieldUntouched('profileAudienceUids')
                     && searchFieldUntouched('public')
                     && searchFieldUntouched('commentCount')
                     && searchFieldUntouched('topScore')
-                    && searchFieldUntouched('searchTokens');
+                    && searchFieldUntouched('searchTokens')
+                    && searchFieldUntouched('likeCount')
+                    && visibilityOk();
       allow delete: if isAuthor();
 
       match /comments/{commentId} {
@@ -609,9 +698,9 @@ service cloud.firestore {
           return get(/databases/$(database)/documents/Posts/$(postId)).data.get('public', false) == true
                  && exists(/databases/$(database)/documents/Follows/$(request.auth.uid + '_' + get(/databases/$(database)/documents/Posts/$(postId)).data.author));
         }
-        // TRANSITIONAL-AUDIENCE (comments): old builds read a post's comments with no audience
-        // filter. Drop `|| authed()` at step 2 to enforce.
-        allow read: if inPostAudience() || authed();
+        // Strict since 2026-12-06. Anyone who can read a public post (Search) can read its comments.
+        allow read: if inPostAudience()
+                    || (authed() && get(/databases/$(database)/documents/Posts/$(postId)).data.get('public', false) == true);
         // Create keeps the audience check: a real commenter is in the post's audience on any build,
         // so this is version-independent and enforced NOW.
         allow create: if createsAsSelf() && inPostAudience();

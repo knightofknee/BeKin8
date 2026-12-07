@@ -3,8 +3,9 @@
 // friendships (a comment, a new follower, a friend who joined), whether or not you take phone
 // notifications for it. Beacon activity is not here; it lives in each beacon's chat. Opening the
 // screen marks everything read. Everyone has this list; there is no switch to turn it off.
+import { goTab } from "../lib/nav";
 import React, { useEffect, useRef, useState } from "react";
-import { Alert, FlatList, Pressable, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, Alert, FlatList, Pressable, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
@@ -16,6 +17,8 @@ import BottomBar from "../components/BottomBar";
 import { SCREEN_PAD } from "../components/ui/layout";
 import { clearActivity, markActivityRead, useActivity, type ActivityItem } from "../lib/activity";
 import { selection, tap } from "../utils/haptics";
+import UndoRow from "../components/UndoRow";
+import { schedulePending, undoPending, usePendingUndo, useUndoOwner } from "../lib/pendingUndo";
 
 const ICONS: Record<string, keyof typeof Ionicons.glyphMap> = {
   post_comment: "chatbubble-ellipses-outline",
@@ -37,7 +40,17 @@ export default function ActivityScreen() {
   const { user, profile } = useAuth();
   const { colors } = useTheme();
   const uid = user?.uid ?? null;
-  const { items, loaded } = useActivity(uid);
+  const { items: allItems, loaded } = useActivity(uid);
+  // Clear: no confirm (Brian, 2026-12-06). The cleared ones go behind one Undo row and are only
+  // deleted when you leave this screen (lib/pendingUndo); anything new that arrives still shows.
+  const undoOwner = useUndoOwner();
+  const pendingUndo = usePendingUndo();
+  const clearKey = `activity-clear:${uid}`;
+  const [clearedIds, setClearedIds] = useState<ReadonlySet<string>>(new Set());
+  const clearHeld = pendingUndo.has(clearKey);
+  // The cleared ones stay filtered after the Clear commits (backgrounding commits it while this
+  // screen is still open, and the deletes take a moment to land); only Undo brings them back.
+  const items = clearedIds.size ? allItems.filter((i) => !clearedIds.has(i.id)) : allItems;
 
   // Follow back, per follower. Same rule as the profile screen: only between two public profiles,
   // not for someone whose circle I am already in, and only while I do not follow them yet.
@@ -87,24 +100,39 @@ export default function ActivityScreen() {
 
   const open = (a: ActivityItem) => {
     tap();
-    if (a.type === "post_comment" && a.data.postId) {
-      router.push(`/feed?postId=${encodeURIComponent(a.data.postId)}${a.data.commentId ? `&commentId=${encodeURIComponent(a.data.commentId)}` : ""}`);
+    if ((a.type === "list_suggestion" || a.type === "suggestion_added") && a.data.postId) {
+      // Made on a post: the post, where the suggestions are.
+      goTab(`/feed?postId=${encodeURIComponent(a.data.postId)}` as any);
+    } else if ((a.type === "list_suggestion" || a.type === "suggestion_added") && a.data.username) {
+      // Made on the profile: the list there.
+      router.push({ pathname: "/profile/[username]", params: { username: a.data.username, ...(a.data.list ? { list: a.data.list } : {}) } });
+    } else if (a.type === "post_comment" && a.data.postId) {
+      goTab(`/feed?postId=${encodeURIComponent(a.data.postId)}${a.data.commentId ? `&commentId=${encodeURIComponent(a.data.commentId)}` : ""}` as any);
     } else if (a.data.username) {
       router.push(`/profile/${a.data.username}`);
     } else if (a.type === "friend") {
-      router.push("/friends");
+      goTab("/friends");
     }
   };
 
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: colors.bg }} edges={["top", "left", "right"]}>
       <View style={[st.header, { borderBottomColor: colors.border }]}>
-        <Pressable onPress={() => { tap(); router.canGoBack() ? router.back() : router.replace("/home"); }} hitSlop={12} accessibilityRole="button" accessibilityLabel="Back">
+        <Pressable onPress={() => { tap(); router.canGoBack() ? router.back() : goTab("/home"); }} hitSlop={12} accessibilityRole="button" accessibilityLabel="Back">
           <Ionicons name="chevron-back" size={26} color={colors.text} />
         </Pressable>
         <Text style={[st.title, { color: colors.text }]}>Notifications</Text>
         {items.length ? (
-          <Pressable onPress={() => { tap(); clearActivity(items.map((i) => i.id)); }} hitSlop={10} accessibilityRole="button">
+          <Pressable onPress={() => {
+            selection();
+            const ids = [...clearedIds, ...items.map((i) => i.id)];
+            setClearedIds(new Set(ids));
+            schedulePending(clearKey, {
+              label: `Cleared ${ids.length} notification${ids.length === 1 ? "" : "s"}`,
+              owner: undoOwner,
+              commit: () => clearActivity(ids),
+            });
+          }} hitSlop={10} accessibilityRole="button">
             <Text style={[st.clear, { color: colors.primary }]}>Clear</Text>
           </Pressable>
         ) : (
@@ -115,7 +143,14 @@ export default function ActivityScreen() {
         data={items}
         keyExtractor={(i) => i.id}
         contentContainerStyle={{ padding: SCREEN_PAD, paddingBottom: 110 }}
-        ListEmptyComponent={loaded ? <Text style={[st.empty, { color: colors.subtle }]}>Nothing yet.</Text> : null}
+        ListHeaderComponent={clearHeld ? (
+          <UndoRow
+            label={pendingUndo.get(clearKey)!.label}
+            onUndo={() => { undoPending(clearKey); setClearedIds(new Set()); }}
+            style={[st.row, { backgroundColor: colors.card, borderColor: colors.border, paddingVertical: 4, marginBottom: 8 }]}
+          />
+        ) : null}
+        ListEmptyComponent={clearHeld ? null : loaded ? <Text style={[st.empty, { color: colors.subtle }]}>Nothing yet.</Text> : <ActivityIndicator style={{ marginTop: 40 }} color={colors.subtle} />}
         renderItem={({ item }) => (
           <Pressable
             onPress={() => open(item)}

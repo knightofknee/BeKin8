@@ -32,6 +32,7 @@
 //
 // SetupTourDriver (mounted once at the root) does the auto-complete + the finale's live copy, so it
 // works no matter which screen is showing.
+import { goTab } from "../../lib/nav";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { View, Text, TextInput, Pressable, StyleSheet, ActivityIndicator } from "react-native";
 import { doc, setDoc } from "firebase/firestore";
@@ -52,6 +53,7 @@ import { addBrianAsFriend } from "../../lib/addBrian";
 import { shareMyFriendLink } from "../../lib/shareInvite";
 import { track } from "../../lib/analytics";
 import { getSeen, setSeen } from "../../lib/tutorialFlags";
+import { takeTourInterrupted } from "../../lib/launchFlags";
 import { requestHelpHint } from "../../lib/helpHint";
 import { devNotifDecided, devNotifOverride } from "../../lib/devFresh";
 import { AvailabilityDemo, ChatDemo, ShareDemo } from "./TourDemos";
@@ -82,8 +84,8 @@ const MISSIONS: Mission[] = [
   { id: "setup-notifications", key: "notifications", n: 3, doneLabel: "Notifications are on", nextLabel: "Turn on notifications" },
 ];
 
-const goFriends = () => router.navigate("/friends");
-const goHome = () => router.navigate("/home");
+const goFriends = () => goTab("/friends");
+const goHome = () => goTab("/home");
 
 // ---------- shared bits ----------
 
@@ -546,7 +548,9 @@ export function makeFinaleStep(allDone: boolean): TourStep {
     // this says what is true and congratulates nobody for pressing Next.
     // Set to test, neither "let your friends know" nor "for real" is true.
     title: lit ? "Your beacon is lit" : finaleBeacon.test ? "Light your beacon" : finaleBeacon.firstRun ? T.joined : T.finale,
-    dismissDone: lit, // top right: "Later" until it is lit, then "Done"
+    // Top right: "Later" until it is lit. Lit, the bottom button is Done, so the corner is empty
+    // rather than a second Done.
+    hideDismiss: lit,
     interactive: true,
     onEnter: goHome,
     body: <FinaleBody lit={lit} />,
@@ -580,8 +584,11 @@ export function useSetupTour() {
       track("tutorial_complete");
     },
     onClose: () => {
-      setSeen("beacon_intro");
-      setSeen("first_tour_done");
+      // Closed for a notification (lib/launchFlags): not seen, so it comes back next launch.
+      if (!takeTourInterrupted()) {
+        setSeen("beacon_intro");
+        setSeen("first_tour_done");
+      }
       opts?.onClose?.();
     },
     // "Later". Each step's onEnter already put the app on the page it is about (Home, Feed, New

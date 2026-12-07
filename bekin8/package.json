@@ -12,7 +12,8 @@
     "lint": "eslint .",
     "test": "jest",
     "export-web": "WEB_EXPORT=1 expo export --platform web --output-dir dist-web && cp node_modules/canvaskit-wasm/bin/full/canvaskit.wasm dist-web/",
-    "publish-web": "npm run export-web && rsync -a --delete dist-web/ ../../../Documents/GitHub/the-waldgrave/public/bekin/app/"
+    "publish-web": "npm run export-web && rsync -a --delete dist-web/ ../../../Documents/GitHub/the-waldgrave/public/bekin/app/",
+    "postinstall": "patch-package"
   },
   "dependencies": {
     "@expo/vector-icons": "^15.0.3",
@@ -76,6 +77,7 @@
     "eslint": "^9.25.0",
     "eslint-config-expo": "~55.0.1",
     "jest": "^29.7.0",
+    "patch-package": "^8.0.1",
     "ts-jest": "^29.4.12",
     "typescript": "~5.9.2"
   },
